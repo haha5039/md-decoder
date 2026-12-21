@@ -77,11 +77,11 @@
             </div>
           </div>
 
-          <p class="resource-note" data-i18n="main.resourceNote">이벤트 종료까지 사용할 도전·힌트와 남은 문제 수를 입력하세요. 지급 횟수는 자동으로 더하지 않습니다.</p>
+          <p class="resource-note" data-i18n="main.resourceNote">현재 문제를 포함한 남은 문제 수와 보유 횟수를 입력하세요. 일일 지급은 자동으로 더하지 않습니다.</p>
 
           <!-- 1. Direct Hints Section -->
           <div class="panel-section" style="margin-bottom: 1.25rem;">
-            <h3 style="font-size: 0.95rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--panel-border); padding-bottom: 0.4rem; color: var(--text-main); display: flex; align-items: center; gap: 0.3rem;">
+            <h3 id="clueHeading" tabindex="-1" style="font-size: 0.95rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--panel-border); padding-bottom: 0.4rem; color: var(--text-main); display: flex; align-items: center; gap: 0.3rem;">
               <span>🔍</span> <span data-i18n="main.directTitle">1. 정답 카드 확실한 정보 입력</span>
             </h3>
             <p class="hint-desc" data-i18n="main.directDesc" style="margin-bottom: 0.75rem;">게임에서 공개된 실제 값을 입력하세요. 프레임은 펜듈럼 포함 여부까지 똑같이 선택하세요.</p>
@@ -308,12 +308,12 @@
             <div class="rec-header-row">
               <div style="display: flex; flex-direction: column; gap: 0.25rem;">
                 <h3 data-i18n="main.recommendTitle" style="margin: 0; font-size: 1.15rem; display: flex; align-items: center; gap: 0.4rem; border-bottom: none; padding-bottom: 0;">💡 추천 픽 및 전략</h3>
-                <p class="rec-desc" data-i18n="main.recommendDesc" style="margin: 0; color: var(--text-muted); font-size: 0.85rem;">다양한 게임 상황에 맞춤화된 추천 판단 방식을 제공합니다.</p>
+                <p class="rec-desc" data-i18n="main.recommendDesc" style="margin: 0; color: var(--text-muted); font-size: 0.85rem;">남은 후보와 힌트, 도전, 문제 수를 함께 고려합니다.</p>
               </div>
               <button id="calcRecBtn" class="btn-calc rec-calc-btn" data-i18n="main.calculate">최적의 카드 계산</button>
             </div>
             
-            <div id="strategyMsg" aria-live="polite">
+            <div id="strategyMsg" aria-live="polite" aria-atomic="true">
               <p class="strategy-summary">현재 단서를 기반으로 최적의 판단을 계산할 수 있습니다. [최적의 카드 계산]을 눌러 추천 카드를 확인하세요.</p>
             </div>
 
@@ -360,7 +360,7 @@
                 <button class="btn-toggle" data-criteria="expected" data-i18n="criteria.expected" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">평균 잔여 최소 (Average)</button>
                 <button class="btn-toggle" data-criteria="afterHint" data-i18n="criteria.afterHint" hidden>판정 후 힌트 1회 · 2회 내 성공</button>
               </div>
-              <p id="autoCriteriaReason" class="resource-note" aria-live="polite"></p>
+              <p id="autoCriteriaReason" class="resource-note"></p>
               <div id="criteriaDesc" style="font-size: 0.8rem; color: var(--text-muted); background: rgba(0,0,0,0.25); padding: 0.5rem 0.75rem; border-radius: 6px; border-left: 3px solid var(--accent-blue); line-height: 1.4;">
                 <strong>기대 정보량 (Entropy):</strong> 전체 후보군을 가장 고르게 여러 판정 그룹으로 나누는 표준 알고리즘입니다. 실제 공개 값을 반영하며 최단 해결 횟수를 보장하지는 않습니다.
               </div>

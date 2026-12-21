@@ -86,6 +86,56 @@ try {
 
   // Draw the test cases from the current snapshot, without pinning totals or identities.
   const frames = Object.groupBy(cards, card => card.frameType);
+  // One submission per challenge. Use a real multi-answer DEF group and
+  // check the actual recommendation, persisted counts and worker refresh.
+  const pool = Object.values(Object.groupBy(cards.filter(c => c.def >= 0 && c.def != null), c => c.def))
+    .find(group => group.length >= 10 && new Set(group.map(getAnswerKey)).size > 2);
+  if (pool) {
+    await click('resetBtn');
+    await input('hintsLeft', 10);
+    await input('totalAttemptsLeft', 2);
+    await input('problemsLeft', 2);
+    await input('directDef', pool[0].def);
+    await click('applyDirectHintBtn');
+    await recommend();
+    const checkPinned = async () => {
+      await page.locator('#strategyMsg .record-recommendation').waitFor();
+      assert.equal(await byId('scoutSection').isVisible(), false);
+      assert.equal(await page.locator('[data-criteria="twoShot"]').isDisabled(), true);
+      assert.equal(await page.locator('[data-criteria="afterHint"]').isVisible(), false);
+      assert.equal(await byId('nextMove').isVisible(), false);
+      const id = Number(await page.locator('.record-recommendation').getAttribute('data-card-id'));
+      const answer = getAnswerKey(cards.find(c => c.id === id));
+      const counts = Object.groupBy(pool, getAnswerKey);
+      assert.equal(counts[answer].length, Math.max(...Object.values(counts).map(xs => xs.length)));
+      await fitsScreen();
+    };
+    await checkPinned();
+    assert.match(await read('strategyMsg'), /최대 10회/);
+    await page.locator('[data-criteria="entropy"]').click();
+    await checkPinned();
+    await page.locator('.clue-link').click();
+    assert.equal(await byId('clueHeading').evaluate(el => el === document.activeElement), true);
+    assert.equal((await stored()).remainingHints, 10);
+    await input('hintsLeft', 1);
+    await page.locator('#strategyMsg .hint-metrics').waitFor();
+    assert.match(await read('strategyMsg'), /전체 완주 확률/);
+    await byId('localeSelect').selectOption('en');
+    assert.match(await read('strategyMsg'), /Estimated chance to finish all/);
+    await checkPinned();
+    await input('totalAttemptsLeft', 3);
+    await page.locator('[data-criteria="twoShot"]:enabled').waitFor();
+    assert.match(await read('strategyMsg'), /at most 2 guesses/);
+    await input('problemsLeft', 4);
+    await page.locator('.campaign-budget[data-mode="shortfall"]').waitFor();
+    assert.match(await read('strategyMsg'), /at least 1 more/);
+    await input('totalAttemptsLeft', 0);
+    await checkPinned();
+    assert.equal(await page.locator('.hint-advice[data-decision="use"]').count(), 0);
+    await byId('localeSelect').selectOption('ko');
+    await click('resetBtn');
+    console.log('Shared attempts, hint timing, manual rankings and shortfall passed.');
+  }
   const pendulum = Object.values(frames).filter(group => group[0].frameType.endsWith('_pendulum'))
     .find(group => {
       const types = new Set(group.map(getAnswerKey));

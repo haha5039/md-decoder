@@ -8,6 +8,7 @@
     "test:data": "node --test tests/card-data.test.js",
     "test:ui": "node scripts/check-ui.mjs",
     "evaluate": "node evaluate_algorithm.js",
+    "evaluate:campaign": "node scripts/evaluate-campaign.mjs",
     "compare": "node simulate_compare.js",
     "data:update": "node merge_data.js",
     "dev": "vite --host",

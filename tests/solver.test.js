@@ -117,9 +117,10 @@ test('automatic strategy matches the computed horizon and keeps exploration beyo
   assert.equal(chooseCriteria({ attempts: 1, twoTurnExact: true, candidateCount: 2 }), 'oneShot');
 });
 
-test('planning horizon does not force a one-shot gamble just because several challenges remain', () => {
-  assert.equal(allocateAttempts(7, 3), 7);
-  assert.equal(allocateAttempts(4, 4), 4);
+test('reserve one guess for every later challenge when a full finish is feasible', () => {
+  assert.equal(allocateAttempts(7, 3), 5);
+  assert.equal(allocateAttempts(5, 4), 2);
+  assert.equal(allocateAttempts(4, 4), 1);
   assert.equal(allocateAttempts(4, 8), 4);
   assert.equal(allocateAttempts(4, 1), 4);
   assert.equal(allocateAttempts(0, 3), 0);
@@ -147,12 +148,13 @@ test('four-turn search retains target multiplicity and prefers saving attempts a
   assert.equal(best.card.atk, 1000);
 });
 
-test('a hint that raises immediate success can still be saved when two guesses already guarantee success', () => {
+test('a guaranteed two-guess solution can save a shared hint, but the last challenge can spend it to finish early', () => {
   const cards = [card(1), card(2, { atk: 2000 })];
   const result = createSolver(cards)({ candidateIds: [1, 2], attempts: 2, revealedStats: ['frameType', 'level', 'attribute', 'race', 'def'] });
   close(result.hint.oneShotGain, 0.5); close(result.hint.solveGain, 0); close(result.hint.attemptsSaved, 0.5);
-  const request = { attempts: 4, remainingHints: 1, problemsLeft: 1, candidateCount: 2, hint: result.hint, bestGuessExpectedRemaining: result.bestGuessExpectedRemaining };
+  const request = { attempts: 4, remainingHints: 1, problemsLeft: 2, candidateCount: 2, hint: result.hint, bestGuessExpectedRemaining: result.bestGuessExpectedRemaining };
   assert.equal(recommendHintUse(request).decision, 'save');
+  assert.equal(recommendHintUse({ ...request, problemsLeft: 1 }).decision, 'use');
   assert.equal(recommendHintUse({ ...request, remainingHints: 8 }).decision, 'use');
 });
 

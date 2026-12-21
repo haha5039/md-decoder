@@ -1,5 +1,68 @@
 import { createSolver, sortScores, chooseCriteria } from './solver.js';
+import { nextAction } from './strategy.js';
 import { filterCandidatesByHints, getRevealedValue, STAT_KEYS, getGuessFeedback, hintsFromFeedback } from './utils.js';
+
+// Draw the card and the entire clue order up front. Two strategies get the
+// same problems even if they spend a different number of hints along the way.
+export function makeCampaigns(cards, count, problems, seed) {
+  const catalog = [...cards].sort((a, b) => a.id - b.id);
+  let state = seed >>> 0;
+  const draw = n => {
+    let t = state = (state + 0x6D2B79F5) >>> 0;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return Math.floor(((t ^ t >>> 14) >>> 0) * n / 4294967296);
+  };
+  return Array.from({ length: count }, () => Array.from({ length: problems }, () => {
+    const target = catalog[draw(catalog.length)];
+    const order = [...STAT_KEYS];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = draw(i + 1);
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    return { target, order };
+  }));
+}
+
+export function simulateCampaign(cards, solve, problems, { attempts, remainingHints }) {
+  let solved = 0;
+  for (const { target, order } of problems) {
+    if (!attempts) break;
+    let candidates = cards;
+    const used = [], revealed = new Set();
+    const reveal = stat => {
+      if (!stat || revealed.has(stat)) throw new Error('Invalid hint');
+      revealed.add(stat);
+      const value = getRevealedValue(target, stat);
+      candidates = candidates.filter(c => getRevealedValue(c, stat) === value);
+    };
+    reveal(order[0]);
+    while (attempts > 0) {
+      const result = solve({ candidateIds: candidates.map(c => c.id), attempts, remainingHints,
+        problemsLeft: problems.length - solved, guessedIds: used, revealedStats: [...revealed] });
+      const { ranked, advice } = nextAction(result);
+      if (advice.decision === 'use') {
+        if (!remainingHints) throw new Error('No hint available');
+        remainingHints--;
+        reveal(order.find(stat => !revealed.has(stat)));
+        continue;
+      }
+      const guess = ranked.best?.card;
+      if (!guess || used.includes(guess.id)) throw new Error('No valid move');
+      used.push(guess.id);
+      attempts--;
+      const feedback = getGuessFeedback(guess, target);
+      if (feedback.won) {
+        solved++;
+        break;
+      }
+      for (const stat of Object.keys(feedback.revealed)) revealed.add(stat);
+      candidates = filterCandidatesByHints(candidates, hintsFromFeedback(guess, feedback, String(used.length)));
+      if (!candidates.includes(target)) throw new Error('Eliminated the target');
+    }
+  }
+  return { complete: solved === problems.length, solved, attempts, remainingHints };
+}
 
 export function makeScenarios(cards, count = 12, seed = 20260926) {
   let state = seed >>> 0;

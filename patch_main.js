@@ -108,8 +108,8 @@ function calculateBestGuesses() {
   scouts.sort((a, b) => b.entropy - a.entropy);
   
   return {
-    snipes: snipes.slice(0, 5),
-    scouts: scouts.slice(0, 5),
+    snipes: snipes.slice(0, 6),
+    scouts: scouts.slice(0, 6),
     bestExpected: snipes.length > 0 ? snipes[0].expectedRemaining : 0
   };
 }

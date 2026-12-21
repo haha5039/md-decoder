@@ -1,6 +1,7 @@
-import { STAT_KEYS, getValidLevels, getTargetRulesLevel, getAnswerKey, isFrameMatch } from './utils.js';
+import { STAT_KEYS, getValidLevels, getTargetRulesLevel, getAnswerKey, getRevealedValue, isFrameMatch } from './utils.js';
 import { planMoves } from './lookahead.js';
 import { evaluateHint, PLANNER_LIMIT } from './hint-planner.js';
+import { challengeBudget, createFinishPlanner, hintsForCertainty } from './campaign.js';
 
 export { PLANNER_LIMIT };
 
@@ -58,6 +59,7 @@ function packTargets(targets) {
 
 export function createSolver(cards) {
   const { records, frameHits, levelHits, bucketCapacity } = prepareCards(cards);
+  const compareFinish = createFinishPlanner(cards);
 
   return function solve({ candidateIds, guessedIds = [], revealedStats = [], attempts = 2,
     remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts }) {
@@ -90,9 +92,11 @@ export function createSolver(cards) {
       target.answerWeight = weights.get(target.answerKey);
     }
     const rows = packTargets(targets);
-    const depth = Math.max(1, Math.min(4, Math.floor(Number(attempts) || 1)));
+    const budget = challengeBudget(resourceAttempts, problemsLeft);
+    remainingHints = Number.isFinite(Number(remainingHints)) ? Math.max(0, Math.floor(Number(remainingHints))) : 0;
+    const depth = Math.max(1, Math.min(4, budget.available, Math.floor(Number(attempts) || 1)));
     const scores = [];
-    if (!total) return { snipes: [], scouts: [], twoTurnExact: false, total, hint: null, durationMs: 0 };
+    if (!total) return { snipes: [], scouts: [], twoTurnExact: false, total, hint: null, budget, remainingHints, durationMs: 0 };
     const counts = new Int32Array(bucketCapacity);
     const touched = [];
     const nextWins = new Int32Array(bucketCapacity);
@@ -168,11 +172,22 @@ export function createSolver(cards) {
     const planner = depth > 2 && scores.length ? planMoves(context) : null;
     const metric = depth === 1 ? 'oneShot' : depth === 2 ? 'twoShot' : 'horizon';
     const bestMove = sortScores(scores, metric)[0];
-    const hint = evaluateHint({ ...context, planner, bestMove, remainingHints,
-      unknown: STAT_KEYS.filter(stat => !revealedStats.includes(stat)),
+    const unknown = STAT_KEYS.filter(stat => !revealedStats.includes(stat));
+    const hint = evaluateHint({ ...context, planner, bestMove, remainingHints, unknown,
       cost: getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft)
     });
-    if (hint) hint.guessedCount = used.size;
+    if (hint) {
+      hint.guessedCount = used.size;
+      // A legacy partial frame/level may be marked as revealed without a
+      // single exact value. Ask to complete it before promising a sure answer.
+      hint.incomplete = STAT_KEYS.filter(stat => revealedStats.includes(stat) &&
+        targets.some(t => getRevealedValue(t.card, stat) !== getRevealedValue(targets[0].card, stat)));
+      hint.allPlayable = targets.every(target => target.playable);
+      if (budget.reserved && budget.available === 1 && !hint.incomplete.length && hint.currentOneShotProb < 1
+        && remainingHints > 0 && remainingHints < hintsForCertainty(unknown.length, budget.problems)) {
+        hint.finish = compareFinish({ targets, unknown, total, hint, problems: budget.problems, hints: remainingHints });
+      }
+    }
     const canPlanHint = depth === 2 && Boolean(hint?.timing) && bestMove.oneShotProb < 1;
     // Optimize the final challenge for success with the available hint.
     // If resources are shared with other challenges, leave this comparison opt-in.
@@ -188,7 +203,7 @@ export function createSolver(cards) {
     }
     return {
       snipes, scouts, twoTurnExact: true, horizonDepth: depth, horizonExact: planner?.exact ?? true,
-      canPlanHint, preferAfterHint,
+      canPlanHint, preferAfterHint, budget, remainingHints,
       planningAttempts: depth, profileCount: targets.length, answerCount: weights.size, total, hint,
       bestGuessExpectedRemaining: Math.min(...scores.map(score => score.expectedRemaining)),
       durationMs: performance.now() - started
@@ -216,7 +231,8 @@ export function sortScores(list, criteria) {
   });
 }
 
-export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candidateCount, preferAfterHint = false }) {
+export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candidateCount, preferAfterHint = false, budget, problemsLeft }) {
+  attempts = budget?.available ?? allocateAttempts(attempts, problemsLeft);
   if (attempts <= 1) return 'oneShot';
   if (attempts === 2 && preferAfterHint) return 'afterHint';
   if (attempts >= 3 && horizonDepth >= 3) return 'horizon';
@@ -224,11 +240,8 @@ export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candi
   return candidateCount <= PLANNER_LIMIT ? 'expected' : 'entropy';
 }
 
-export function allocateAttempts(totalAttempts) {
-  const total = Number.isFinite(Number(totalAttempts)) ? Math.max(0, Math.floor(Number(totalAttempts))) : 0;
-  // Future challenge difficulty is unknown. Use the available pool for the
-  // current decision, then conserve resources by preferring fewer guesses.
-  return total;
+export function allocateAttempts(totalAttempts, problemsLeft = 1) {
+  return challengeBudget(totalAttempts, problemsLeft).available;
 }
 
 export function getHintOpportunityCost(attempts, remainingHints, problemsLeft = 1) {
@@ -244,6 +257,7 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
   const hints = Number.isFinite(Number(remainingHints)) ? Math.max(0, Math.floor(Number(remainingHints))) : 0;
   const tries = Number.isFinite(Number(attempts)) ? Math.max(0, Math.floor(Number(attempts))) : 0;
   const problems = Number.isFinite(Number(problemsLeft)) ? Math.max(1, Math.floor(Number(problemsLeft))) : 1;
+  const budget = challengeBudget(tries, problems);
   const candidates = Number.isFinite(Number(candidateCount)) ? Math.max(0, Number(candidateCount)) : 0;
   if (!hints) return { decision: 'unavailable', reason: 'noHints' };
   if (!hint?.unknownCount || candidates <= 1) return {
@@ -267,7 +281,7 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
   const attemptsSaved = Math.max(0, hint.attemptsSaved ?? 0);
   const opportunityCost = getHintOpportunityCost(tries, hints, problems);
   const judgments = Number.isFinite(Number(guessedCount)) ? Math.max(0, Math.floor(Number(guessedCount))) : 0;
-  const metrics = { lastAttempt: tries === 1, expectedRemaining, reductionRate, oneShotGain, relativeToGuess, currentOneShotProb,
+  const metrics = { lastAttempt: budget.available === 1, expectedRemaining, reductionRate, oneShotGain, relativeToGuess, currentOneShotProb,
     expectedOneShotProb, scarcity, evaluationDepth, solveGain, attemptsSaved, opportunityCost, guessedCount: judgments };
 
   // Hints are granted at one quarter of the daily attempt rate. Preserve their
@@ -275,10 +289,21 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
   if (tries === 0) return { decision: 'save', reason: 'noAttempts', ...metrics };
 
   if (currentOneShotProb >= 1 - 1e-10) return { decision: 'save', reason: 'guaranteedGuess', ...metrics };
-  if (problems === 1 && hints >= hint.unknownCount && opportunityCost <= 0.5) {
-    return { decision: 'use', reason: 'finishRevealing', ...metrics };
+  if (hint.incomplete?.length) return { decision: 'save', reason: 'incomplete', ...metrics };
+  const reachable = Math.min(tries, problems);
+  const needed = hintsForCertainty(hint.unknownCount, reachable);
+  if (hints >= needed && hint.allPlayable !== false) {
+    // Once there are enough hints to identify every reachable answer, further
+    // attempts spent exploring cannot improve the number of solved challenges.
+    const reason = budget.shortfall ? 'coverReachable' : problems > 1 ? 'coverAll' : 'finishRevealing';
+    return { decision: 'use', reason, needed, reachable, ...metrics };
   }
-  if (tries === 1 && problems === 1 && (hint.budgetProb ?? expectedOneShotProb) > currentOneShotProb + 1e-10) {
+  if (budget.reserved && budget.available === 1 && hint.finish) {
+    const { submit, reveal } = hint.finish;
+    const use = reveal > submit * (1 + 1e-10);
+    return { decision: use ? 'use' : 'save', reason: use ? 'finishNow' : 'finishLater', finish: hint.finish, ...metrics };
+  }
+  if (tries === 1 && (hint.budgetProb ?? expectedOneShotProb) > currentOneShotProb + 1e-10) {
     return { decision: 'use', reason: 'protectLastAttempt', ...metrics };
   }
   if (hintReduction < 0.5 && oneShotGain < 0.001) return { decision: 'save', reason: 'noValue', ...metrics };
@@ -304,7 +329,7 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
     return { decision: 'save', reason: 'firstJudgment', ...metrics };
   }
   const informationValue = hint.informationEquivalentAttempts ?? 0;
-  const protectsLastAttempt = tries === 1 && (problems === 1 ? solveGain > 1e-10 : solveGain >= Math.max(0.03, 0.08 * opportunityCost));
+  const protectsLastAttempt = budget.available === 1 && solveGain > 1e-10;
   const improvesSuccess = solveGain >= Math.min(0.35, 0.15 * opportunityCost);
   const savesAttempts = evaluationDepth >= 2 && attemptsSaved >= opportunityCost;
   const valuableInformation = judgments > 0 && evaluationDepth === 1 && informationValue >= opportunityCost

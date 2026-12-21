@@ -1,4 +1,4 @@
-import { distinctScores, sortScores } from './solver.js';
+import { chooseCriteria, distinctScores, recommendHintUse, sortScores } from './solver.js';
 import { getAnswerKey, getGuessFeedback, getRevealedValue, getValidLevels, isFrameMatch, isLevelMatch } from './utils.js';
 
 export const RECOMMENDATION_LIMIT = 5;
@@ -22,7 +22,7 @@ export function visibleScores(scores) {
 // The banner and the two lists share the same eligible cards. In particular,
 // changing a comparison metric cannot recommend a scout on the final attempt.
 export function rankRecommendations(result, criteria, attempts) {
-  const final = attempts <= 1;
+  const final = (result.budget?.available ?? attempts) <= 1;
   const snipes = distinctScores(result.snipes, criteria);
   const guaranteed = snipes.some(score => score.oneShotProb === 1);
   const scouts = final || guaranteed ? [] : distinctScores(result.scouts, criteria);
@@ -33,6 +33,21 @@ export function rankRecommendations(result, criteria, attempts) {
   }
   const best = sortScores([snipes[0], scouts[0]].filter(Boolean), criteria)[0];
   return { best, snipes, scouts, guaranteed, final };
+}
+
+// UI, worker results and multi-problem simulations must agree on the next
+// action. Manual comparisons can change the card used for the hint timing.
+export function nextAction(result, manualCriterion) {
+  const { budget, hint, total, remainingHints, bestGuessExpectedRemaining } = result;
+  const automatic = result.snipes.some(item => item.oneShotProb === 1)
+    ? 'oneShot' : chooseCriteria({ ...result, candidateCount: total });
+  const criterion = manualCriterion ?? automatic;
+  const ranked = rankRecommendations(result, criterion, budget.available);
+  const advice = recommendHintUse({
+    attempts: budget.total, problemsLeft: budget.problems, remainingHints, candidateCount: total,
+    hint: hint ? { ...hint, timing: ranked.best?.hintTiming ?? null } : null, bestGuessExpectedRemaining
+  });
+  return { criterion, ranked, advice };
 }
 
 // Public hint values are exact, but a guess can match several of them at once.

@@ -630,6 +630,25 @@ button {
 }
 .hint-advice > p { margin: 0.35rem 0 0; }
 .hint-advice .hint-metrics { color: var(--text-muted); font-size: 0.8rem; }
+#strategyMsg .campaign-budget {
+  background: var(--soft-bg);
+  color: var(--text-main);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.campaign-budget[data-mode="shortfall"] { border-inline-start: 3px solid var(--miss-text); }
+.campaign-budget[data-mode="oneEach"] { border-inline-start: 3px solid var(--link-text); }
+.hint-advice, .campaign-budget { word-break: keep-all; overflow-wrap: anywhere; }
+.clue-link {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  color: var(--link-text);
+  font-weight: 650;
+  min-height: 44px;
+  margin-bottom: -0.45rem;
+}
+#clueHeading { scroll-margin-top: 1rem; }
 .frame-details { margin: 0 0 0.15rem 0.75rem; padding: 0.5rem 0.65rem; border-left: 2px solid var(--panel-border); }
 .frame-detail-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; font-size: 0.85rem; }
 .frame-detail-row .btn-toggle { min-width: 72px; padding: 0.45rem 0.75rem; font-size: 0.85rem; border-radius: 8px; font-weight: bold; }

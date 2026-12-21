@@ -6,8 +6,9 @@ import { initializeTheme } from './theme.js';
 import './card-images.js';
 import { bindCardSearch, searchCards } from './card-search.js';
 
-import { rankRecommendations, matchChances, previewFollowUps, RECOMMENDATION_LIMIT } from './strategy.js';
-import { allocateAttempts, chooseCriteria, recommendHintUse } from './solver.js';
+import { nextAction, matchChances, previewFollowUps, RECOMMENDATION_LIMIT } from './strategy.js';
+import { chooseCriteria } from './solver.js';
+import { challengeBudget } from './campaign.js';
 import { renderDataStatus } from './data-status.js';
 import { formatHintAdvice } from './hint-advice.js';
 import { getFrameInput } from './frame-result.js';
@@ -860,8 +861,7 @@ function calculateRecommendations() {
         candidateIds: candidates.map(card => card.id),
         guessedIds: [...new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId))],
         revealedStats: [...new Set(hints.filter(hint => hint.isCorrect).map(hint => hint.stat))],
-        attempts: Math.min(4, Math.max(1, allocateAttempts(attempts, problems))),
-        resourceAttempts: attempts, remainingHints: budget(hintsLeft.value), problemsLeft: problems
+        attempts, remainingHints: budget(hintsLeft.value), problemsLeft: problems
       }
     });
   } catch (error) {
@@ -875,30 +875,39 @@ function updateHintStrategy(autoSelect = false) {
   const attempts = budget(totalAttemptsLeft.value);
   const remainingHints = budget(hintsLeft.value);
   const problems = budget(problemsLeft.value, 1);
-  const guaranteed = calculatedResults?.snipes.some(score => score.oneShotProb === 1);
-  const unavailable = (activeCriteria === 'twoShot' && (attempts < 2 || !calculatedResults?.twoTurnExact))
+  const plan = calculatedResults?.budget ?? challengeBudget(attempts, problems);
+  const { available, reserved, shortfall } = plan;
+  const unavailable = (activeCriteria === 'twoShot' && (available < 2 || !calculatedResults?.twoTurnExact))
     || (activeCriteria === 'afterHint' && !calculatedResults?.canPlanHint)
     || (activeCriteria === 'horizon' && !(calculatedResults?.horizonDepth >= 3));
-  if ((autoSelect && !manualCriteria) || unavailable) {
-    activeCriteria = guaranteed ? 'oneShot' : chooseCriteria({ attempts, twoTurnExact: calculatedResults?.twoTurnExact,
-      horizonDepth: calculatedResults?.horizonDepth, candidateCount: candidates.length,
-      preferAfterHint: calculatedResults?.preferAfterHint });
-    manualCriteria = false;
+  if (unavailable) manualCriteria = false;
+  const action = calculatedResults && nextAction(calculatedResults, manualCriteria ? activeCriteria : undefined);
+  if (action) activeCriteria = action.criterion;
+  else if ((autoSelect && !manualCriteria) || unavailable) {
+    activeCriteria = chooseCriteria({ attempts: available, candidateCount: candidates.length });
   }
-  updateCriteriaUI(attempts);
-  ranked = calculatedResults && rankRecommendations(calculatedResults, activeCriteria, attempts);
+  updateCriteriaUI(available);
+  ranked = action?.ranked;
+  const guaranteed = ranked?.guaranteed;
   renderRecommendations();
   renderMoveDetails();
   document.getElementById('autoCriteriaReason').textContent = !attempts ? t('dynamic.previewCriteria')
-    : manualCriteria ? t(attempts === 1 ? 'dynamic.lastCriteria' : 'dynamic.manualCriteria')
+    : manualCriteria ? t(available === 1 ? 'dynamic.lastCriteria' : 'dynamic.manualCriteria')
       : t('dynamic.autoCriteriaReason', { attempts, problems, criterion: t(`criteria.${activeCriteria}`) });
   const messages = [];
   let hintAdviceHTML = '';
+  let hintFirst = false;
   if (hasSolvedGuess(hints, allCards, candidates)) {
     calcRecBtn.disabled = true;
     strategyMsg.textContent = t('dynamic.solved');
     return;
   }
+  const budgetKey = shortfall ? 'shortfall' : available === 1 ? 'oneEach'
+    : available <= 4 ? 'limited' : 'shared';
+  const budgetNote = !attempts ? t('dynamic.previewCriteria') : problems > 1 ? t('campaign.' + budgetKey, {
+    attempts, problems, shortfall, reserved, available, hints: remainingHints,
+    average: (attempts / problems).toFixed(1)
+  }) : '';
   if (!candidates.length) {
     calcRecBtn.disabled = true;
     messages.push(t('dynamic.noCandidates'));
@@ -924,23 +933,17 @@ function updateHintStrategy(autoSelect = false) {
       }));
       if (!candidates.includes(best.card)) messages.push(t('main.filterOff'));
     }
-    // Hint value is measured for the current candidate state. Future challenge
-    // count raises the scarcity threshold; it never assigns one hint per problem.
-    const hintAdvice = recommendHintUse({
-      attempts,
-      remainingHints,
-      problemsLeft: problems,
-      candidateCount: candidates.length,
-      hint: calculatedResults.hint ? { ...calculatedResults.hint, timing: best?.hintTiming ?? null } : null,
-      guessedCount: new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId)).size,
-      bestGuessExpectedRemaining: calculatedResults.bestGuessExpectedRemaining
-    });
-    if (calculatedResults.hint && remainingHints && !guaranteed) {
+    const hintAdvice = action.advice;
+    if (!hints.length && attempts) {
+      hintFirst = true;
+      hintAdviceHTML = `<aside class="hint-advice">${escapeHTML(t('campaign.initial'))}</aside>`;
+    } else if (calculatedResults.hint && remainingHints && !guaranteed && attempts) {
       const notice = formatHintAdvice(hintAdvice, calculatedResults.hint);
-      if (best && hintAdvice.decision === 'use') {
+      hintFirst = hintAdvice.decision === 'use';
+      if (best && hintFirst) {
         messages[0] = t('main.saveFallback') + ' ' + messages[0];
       }
-      if (hintAdvice.decision === 'use') notice.reason += ' ' + t('main.recalculateHint');
+      if (hintFirst) notice.reason += ' ' + t('main.recalculateHint');
       hintAdviceHTML = `<aside class="hint-advice" data-decision="${hintAdvice.decision}">
         <strong>${escapeHTML(notice.title)}</strong>
         <p>${escapeHTML(notice.reason)}</p>
@@ -948,8 +951,17 @@ function updateHintStrategy(autoSelect = false) {
       </aside>`;
     }
   }
-  strategyMsg.innerHTML = messages.map((message, index) => `<p class="${index === 0 ? 'strategy-result' : 'strategy-advice'}">${message}</p>`).join('') + hintAdviceHTML;
+  const planHTML = budgetNote ? `<p class="campaign-budget" data-mode="${budgetKey}">${escapeHTML(budgetNote)}</p>` : '';
+  const cardsHTML = messages.map((message, index) => `<p class="${index === 0 ? 'strategy-result' : 'strategy-advice'}">${message}</p>`).join('');
+  strategyMsg.innerHTML = planHTML + (hintFirst ? hintAdviceHTML + cardsHTML : cardsHTML + hintAdviceHTML);
   strategyMsg.classList.toggle('guaranteed-result', Boolean(guaranteed));
+  if (hintFirst) {
+    const link = document.createElement('a');
+    link.href = '#clueHeading';
+    link.className = 'clue-link';
+    link.textContent = t('campaign.enterClue');
+    strategyMsg.querySelector('.hint-advice').append(link);
+  }
   if (ranked?.best && candidates.length > 1) {
     const card = ranked.best.card;
     const record = document.createElement('button');
