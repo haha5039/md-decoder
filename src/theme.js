@@ -29,4 +29,5 @@ export function initializeTheme() {
     theme = theme === 'dark' ? 'light' : 'dark';
     applyTheme(theme);
   });
+  return () => applyTheme(theme);
 }

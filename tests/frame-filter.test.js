@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeCard, ruleCards } from './fixtures/cards.js';
 import { filterCandidatesByHints, getGuessFeedback, hintsFromFeedback, mapFrameType } from '../src/utils.js';
-import { applyAutomaticMatches } from '../src/session.js';
+import { addJudgmentReveals } from '../src/session.js';
 
 const revealedEffect = { type: 'direct', stat: 'frameType', value: 'effect', isCorrect: true };
 
@@ -96,7 +96,7 @@ test('R-Genex Turing O/X input retains matching targets and rejects each conflic
     cardId: guess.id,
     batchId: 'r-genex-turing'
   }));
-  const hints = applyAutomaticMatches(batch, [guess], { revealedFrames: { 'r-genex-turing': 'effect' } });
+  const hints = addJudgmentReveals(batch, { frameType: 'effect' });
   assert.deepEqual(filterCandidatesByHints(cards, hints).map(card => card.id), [101, 102]);
 });
 

@@ -1,0 +1,185 @@
+// Run against the built app, including its real worker and bundled card data.
+// An external URL can be used to check the already-deployed artifact.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+import { monsterCards } from '../src/cards_data.js';
+import { fetchCardManifest, isMonster } from '../src/data.js';
+import { getAnswerKey, getGuessFeedback, getTargetRulesLevel } from '../src/utils.js';
+
+const browser = await chromium.launch(process.env.CHROME_PATH
+  ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' });
+let server;
+try {
+  let base = process.env.UI_BASE_URL;
+  let cards = monsterCards;
+  if (base) {
+    if (!base.endsWith('/')) base += '/';
+    const deployed = await fetchCardManifest(new URL('master_duel_manifest.json', base));
+    cards = deployed.cards.filter(isMonster);
+  } else {
+    server = await preview({ preview: { host: '127.0.0.1', port: 0, strictPort: true, open: false } });
+    base = `http://127.0.0.1:${server.httpServer.address().port}${server.config.base}`;
+  }
+  const page = await browser.newPage({ locale: 'ko-KR', viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(15000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  // Images and fonts on third-party CDNs are not needed for the rule checks.
+  await page.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+  const byId = id => page.locator('#' + id);
+  const click = id => byId(id).click();
+  const read = id => byId(id).innerText();
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('md-decoder-session-v1')));
+  const input = async (id, value) => {
+    await byId(id).fill(String(value));
+    await byId(id).press('Tab');
+  };
+  const fitsScreen = async () => assert.ok(await page.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth), 'Page overflow on mobile');
+  const recommend = async () => {
+    await click('calcRecBtn');
+    await page.locator('#recContainer:not(.hidden) #snipeList button').first().waitFor();
+  };
+
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.locator('#candidateList button').first().waitFor();
+  assert.equal(await read('candidatesCount'), `${cards.length}장 / ${cards.length}장`);
+  await fitsScreen();
+  const short = cards.reduce((a, b) => a.name.length <= b.name.length ? a : b);
+  await byId('cardSearch').fill(short.name);
+  assert.equal(await page.locator('#searchDropdown .search-dropdown-title').first().innerText(), short.name);
+  await byId('cardSearch').press('ArrowDown');
+  await byId('cardSearch').dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(await byId('selectedCardContainer').isVisible(), false);
+  await byId('cardSearch').press('Enter');
+  assert.equal(await read('infoName'), short.name);
+  await click('resetBtn');
+
+  const zero = cards.filter(c => c.level === 0);
+  const guess = zero.find(c => zero.some(t => getTargetRulesLevel(t) !== getTargetRulesLevel(c)));
+  if (guess) {
+    const target = zero.find(c => getTargetRulesLevel(c) !== getTargetRulesLevel(guess));
+    const feedback = getGuessFeedback(guess, target);
+    await byId('cardSearch').fill(guess.name);
+    await click('search-card-' + guess.id);
+    for (const [stat, hit] of Object.entries(feedback.matches)) {
+      await page.locator(`.status-row[data-stat="${stat}"] [data-val="${hit ? 'correct' : 'wrong'}"]`).click();
+    }
+    if (await byId('publicLevel').isVisible()) await byId('publicLevel').selectOption(String(getTargetRulesLevel(target)));
+    await byId('localeSelect').selectOption('en');
+    assert.equal(await read('judgmentProgress'), '6 / 6');
+    await click('applyGuessBtn');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const session = await stored();
+    assert.equal(session.hints.find(h => h.type === 'direct' && h.stat === 'level').value, getTargetRulesLevel(target));
+    assert.equal(session.attempts, 3);
+    await byId('candidateSearch').fill(target.name);
+    assert.equal(await page.locator(`#candidateList [data-card-id="${target.id}"]`).count(), 1);
+    await click('undoHintBtn');
+    assert.equal((await stored()).attempts, 4);
+    await byId('localeSelect').selectOption('ko');
+    console.log('Printed zero, public level, locale, restore and undo passed.');
+  }
+
+  // Draw the test cases from the current snapshot, without pinning totals or identities.
+  const frames = Object.groupBy(cards, card => card.frameType);
+  const pendulum = Object.values(frames).filter(group => group[0].frameType.endsWith('_pendulum'))
+    .find(group => {
+      const types = new Set(group.map(getAnswerKey));
+      return types.size > 1 && types.size < group.length;
+    }) ?? Object.values(frames).find(group => group.length > 1 && group[0].frameType.endsWith('_pendulum'));
+  if (pendulum) {
+    await click('resetBtn');
+    await byId('directFrame').selectOption('pendulum');
+    await click('applyDirectHintBtn');
+    await byId('directFrame').selectOption(pendulum[0].frameType);
+    await click('applyDirectHintBtn');
+    assert.equal((await stored()).remainingHints, 1);
+    await byId('directAttribute').selectOption(pendulum[0].attribute);
+    await click('applyBonusHintBtn');
+    assert.equal((await stored()).remainingHints, 1);
+    await click('undoHintBtn');
+    await input('totalAttemptsLeft', 1);
+    await recommend();
+    const groups = Object.groupBy(pendulum, getAnswerKey);
+    const best = Math.max(...Object.values(groups).map(group => group.length));
+    for (const metric of ['oneShot', 'entropy', 'minimax', 'expected']) {
+      await page.locator(`[data-criteria="${metric}"]`).click();
+      const first = page.locator('#snipeList button').first();
+      const id = Number(await first.getAttribute('data-card-id'));
+      const pick = cards.find(c => c.id === id);
+      assert.equal(groups[getAnswerKey(pick)].length, best);
+      assert.equal(await page.locator('.strategy-result strong').innerText(), pick.name);
+      assert.equal(await byId('scoutSection').isVisible(), false);
+      assert.equal(await page.locator('[data-criteria="twoShot"]').isDisabled(), true);
+      assert.ok(!(await read('strategyMsg')).includes('2회 내'));
+    }
+    await input('totalAttemptsLeft', 2);
+    await page.locator('[data-criteria="twoShot"]:enabled').waitFor();
+    if (best < pendulum.length) {
+      await page.locator('#moveDetails > summary').click();
+      await page.locator('#matchChances tr').first().waitFor();
+      assert.ok((await read('moveSummary')).includes(String(pendulum.length)));
+      await click('nextMoveTitle');
+      await page.locator('#followUps tr').first().waitFor();
+      const remaining = await page.locator('#followUps tr td:first-of-type').allTextContents();
+      const pickId = await page.locator('.record-recommendation').getAttribute('data-card-id');
+      const recommended = cards.find(card => card.id === Number(pickId));
+      assert.ok(recommended);
+      const failed = pendulum.filter(target => !getGuessFeedback(recommended, target).won);
+      assert.equal(remaining.reduce((sum, value) => sum + Number(value), 0), failed.length);
+    }
+    await fitsScreen();
+    console.log('Frame completion, bonus, worker reuse, final attempt and comparisons passed.');
+  }
+
+  const otherStats = c => JSON.stringify([c.attribute, getTargetRulesLevel(c), c.race, c.atk, c.def]);
+  const byStats = Object.groupBy(cards, otherStats);
+  const target = cards.find(c => c.frameType.endsWith('_pendulum')
+    && byStats[otherStats(c)].some(g => g.frameType === c.frameType.split('_')[0])) ?? cards[0];
+  const near = byStats[otherStats(target)].find(c => c.frameType !== target.frameType
+    && Object.values(getGuessFeedback(c, target).matches).every(Boolean));
+  await page.goto(new URL('play.html', base).href, { waitUntil: 'domcontentloaded' });
+  // Fix only the random target and initial hint in this isolated browser.
+  await page.evaluate(([i, total]) => {
+    const random = Math.random;
+    const values = [(i + 0.5) / total, 0.4];
+    try {
+      Math.random = () => values.shift() ?? random();
+      document.getElementById('startGameBtn').click();
+    } finally { Math.random = random; }
+  }, [cards.indexOf(target), cards.length]);
+  const grid = page.locator('#candidateGrid button');
+  const firstCount = await grid.count();
+  if (await byId('playShowMore').isVisible()) {
+    await click('playShowMore');
+    assert.ok(await grid.count() > firstCount);
+  }
+  await byId('playCandidateSearch').fill(target.name);
+  const candidate = page.locator(`#candidateGrid [data-card-id="${target.id}"]`);
+  await candidate.click();
+  await click('cancelConfirmBtn');
+  assert.ok(await candidate.evaluate(node => node === document.activeElement));
+  if (near) {
+    await byId('guessInput').fill(near.name);
+    await click('guess-card-' + near.id);
+    await click('okConfirmBtn');
+    assert.equal(await read('attemptCount'), '1');
+    assert.equal(await byId('victoryModal').isVisible(), false);
+    assert.ok(await byId('playNotice').isVisible());
+    await byId('localeSelect').selectOption('en');
+    assert.equal(await read('attemptCount'), '1');
+  }
+  await candidate.click();
+  await click('okConfirmBtn');
+  assert.ok(await byId('victoryModal').isVisible());
+  await click('restartGameBtn');
+  assert.equal(await read('attemptCount'), '0');
+  await fitsScreen();
+  assert.deepEqual(errors, []);
+  console.log('Practice search, confirmation, history, win and restart passed.');
+} finally {
+  await browser.close();
+  await server?.close();
+}

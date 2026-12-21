@@ -4,6 +4,11 @@ on:
   push:
     branches: ["main", "master"]
   workflow_dispatch:
+    inputs:
+      allow_removals:
+        description: Accept reviewed monster removals from the previous deployment
+        type: boolean
+        default: false
   schedule:
     # Monday 00:00 UTC (09:00 Asia/Seoul).
     - cron: "0 0 * * 1"
@@ -39,14 +44,23 @@ jobs:
         run: npm ci
       - name: Test rules and bundled data
         run: npm test
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v6
       - name: Update Master Duel card data
-        run: npm run data:update
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          ALLOW_REMOVALS: ${{ inputs.allow_removals }}
+        run: |
+          options=(--baseline "${BASE_URL%/}/master_duel_manifest.json")
+          if [[ "$ALLOW_REMOVALS" == "true" ]]; then options+=(--allow-removals); fi
+          npm run data:update -- "${options[@]}"
       - name: Test refreshed card data
         run: npm run test:data
       - name: Build
         run: npm run build
-      - name: Setup Pages
-        uses: actions/configure-pages@v6
+      - name: Check the production UI in Chrome
+        run: npm run test:ui
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:

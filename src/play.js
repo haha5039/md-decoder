@@ -1,14 +1,11 @@
 import './style.css';
-import { allCards as rawCards, dataGeneratedAt } from './cards_data.js';
-import { isFrameMatch, isLevelMatch, getValidLevels, renderCardStatsHTML, translateAttribute, translateFrame, translateRace, getTargetRulesLevel, filterCandidatesByHints, getGuessFeedback, escapeHTML, formatStat } from './utils.js';
+import { monsterCards as allCards, dataGeneratedAt } from './cards_data.js';
+import { renderCardSummary, STAT_KEYS as statKeys, getAnswerKey, getRevealedValue, hintsFromFeedback, getValidLevels, translateAttribute, translateFrame, translateRace, getTargetRulesLevel, filterCandidatesByHints, getGuessFeedback, escapeHTML, formatStat } from './utils.js';
 import { renderDataStatus } from './data-status.js';
-import { alternateCardName, initializeI18n, localizeCardName, t } from './i18n.js';
+import { initializeI18n, localizeCardName, t } from './i18n.js';
 import { initializeTheme } from './theme.js';
-
-let allCards = [];
-initializeI18n(() => window.location.reload());
-initializeTheme();
-
+import './card-images.js';
+import { bindCardSearch, searchCards } from './card-search.js';
 
 // DOM Elements
 const startGameBtn = document.getElementById('startGameBtn');
@@ -23,17 +20,18 @@ const historyTbody = document.getElementById('historyTbody');
 const confirmModal = document.getElementById('confirmModal');
 const confirmMsg = document.getElementById('confirmMsg');
 const confirmImg = document.getElementById('confirmImg');
-const cancelConfirmBtn = document.getElementById('cancelConfirmBtn');
-const okConfirmBtn = document.getElementById('okConfirmBtn');
 
 const victoryModal = document.getElementById('victoryModal');
 const victoryMsg = document.getElementById('victoryMsg');
-const closeVictoryBtn = document.getElementById('closeVictoryBtn');
-const restartGameBtn = document.getElementById('restartGameBtn');
 const undoGuessBtn = document.getElementById('undoGuessBtn');
 
 const candidateGrid = document.getElementById('candidateGrid');
 const candidateCount = document.getElementById('candidateCount');
+const candidateSearch = document.getElementById('playCandidateSearch');
+const candidateStatus = document.getElementById('playVisibleCount');
+const showMore = document.getElementById('playShowMore');
+const PAGE_SIZE = 48;
+let candidateLimit = PAGE_SIZE;
 
 const hintEls = {
   frameType: document.getElementById('hint-frameType'),
@@ -59,17 +57,18 @@ let revealedHints = {
   atk: false,
   def: false
 };
-let systemRevealedKeys = [];
 
 let candidates = [];
 
-const statKeys = ['frameType', 'level', 'attribute', 'race', 'atk', 'def'];
 
-function showPlayMessage(message) {
+let noticeKey = '';
+function showPlayMessage(key, scroll = true) {
+  noticeKey = key;
+  const message = key ? t(key) : '';
   const notice = document.getElementById('playNotice');
   notice.textContent = message;
   notice.hidden = !message;
-  if (message) notice.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  if (message && scroll) notice.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 // Initialize game
@@ -87,7 +86,6 @@ function initGame() {
   pendingGuessCard = null;
   history = [];
   statKeys.forEach(k => revealedHints[k] = false);
-  systemRevealedKeys = [];
   candidates = [...allCards];
   
   // UI Reset
@@ -95,45 +93,41 @@ function initGame() {
   hintUseCountEl.textContent = '0';
   historyTbody.innerHTML = '';
   guessInput.value = '';
-  updateHintUI();
+  candidateSearch.value = '';
+  cardSearch.close();
   
   // Reveal exactly 1 random hint at the start
   revealRandomHint(true);
   
-  // Update Candidates
-  updateCandidates();
-  
   // Update UI Layout
   startGameBtn.textContent = t('play.restartRandom');
   gameArea.style.display = 'grid';
-  victoryModal.style.display = 'none';
-  confirmModal.style.display = 'none';
-  
-
 }
 
 function selectCardForGuess(card) {
   if (gameWon) return;
-  if (history.some(row => !row.isHint && row.card.id === card.id)) { showPlayMessage(t('dynamic.playDuplicate')); return; }
+  if (history.some(row => !row.isHint && row.card.id === card.id)) { showPlayMessage('dynamic.playDuplicate'); return; }
   showPlayMessage('');
   pendingGuessCard = card;
-  confirmMsg.innerHTML = t('dynamic.playConfirm', { card: `<strong>${escapeHTML(localizeCardName(card))}</strong>` });
-  confirmImg.src = card.image_url || '';
-  confirmModal.style.display = 'flex';
+  renderConfirmation();
+  confirmModal.showModal();
 }
 
-cancelConfirmBtn.addEventListener('click', () => {
-  confirmModal.style.display = 'none';
-  pendingGuessCard = null;
-});
+function renderConfirmation() {
+  const name = localizeCardName(pendingGuessCard);
+  confirmMsg.innerHTML = t('dynamic.playConfirm', { card: `<strong>${escapeHTML(name)}</strong>` });
+  confirmImg.src = pendingGuessCard.image_url || '';
+  confirmImg.alt = name;
+}
 
-okConfirmBtn.addEventListener('click', () => {
-  confirmModal.style.display = 'none';
-  if (pendingGuessCard) {
-    submitGuess(pendingGuessCard);
-  }
+confirmModal.addEventListener('submit', event => {
+  event.preventDefault();
+  const card = pendingGuessCard;
   pendingGuessCard = null;
+  confirmModal.close();
+  if (event.submitter?.value === 'submit' && card) submitGuess(card);
 });
+confirmModal.addEventListener('cancel', () => { pendingGuessCard = null; });
 
 function revealRandomHint(isInitial = false) {
   const unrevealed = statKeys.filter(k => !revealedHints[k]);
@@ -141,16 +135,12 @@ function revealRandomHint(isInitial = false) {
   
   const randomKey = unrevealed[Math.floor(Math.random() * unrevealed.length)];
   revealedHints[randomKey] = true;
-  systemRevealedKeys.push(randomKey);
   
   // Push virtual hint row to history
   const hintRow = {
     isHint: true,
     hintType: isInitial ? 'initial' : 'random',
-    key: randomKey,
-    card: {
-      name: isInitial ? t('dynamic.initialHintRow') : t('dynamic.randomHintRow')
-    }
+    key: randomKey
   };
   history.unshift(hintRow);
   
@@ -182,10 +172,10 @@ function updateHintUI() {
       else if (key === 'race') val = translateRace(val);
       
       hintEls[key].textContent = getStatDisplay(val);
-      hintEls[key].style.color = '#2ecc71';
+      hintEls[key].classList.add('is-revealed');
     } else {
       hintEls[key].textContent = '???';
-      hintEls[key].style.color = 'var(--accent-gold)';
+      hintEls[key].classList.remove('is-revealed');
     }
   });
   
@@ -200,58 +190,8 @@ function updateHintUI() {
   }
 }
 
-// Autocomplete logic
-guessInput.addEventListener('input', (e) => {
-  const query = e.target.value.toLowerCase().trim();
-  guessDropdown.innerHTML = '';
-  
-  if (query.length < 1) {
-    guessDropdown.style.display = 'none';
-    return;
-  }
-
-  const matches = allCards.filter(card => 
-    card.name.toLowerCase().includes(query) || 
-    (card.nameEn && card.nameEn.toLowerCase().includes(query))
-  ).slice(0, 50);
-
-  if (matches.length > 0) {
-    guessDropdown.style.display = 'block';
-    matches.forEach(card => {
-      const li = document.createElement('li');
-      li.className = 'search-dropdown-item';
-      
-      const imgUrl = escapeHTML(card.image_url || '');
-      const statsHTML = renderCardStatsHTML(card);
-      const displayName = localizeCardName(card);
-      const alternateName = alternateCardName(card);
-      
-      li.innerHTML = `
-        <img src="${imgUrl}" alt="${escapeHTML(displayName)}" onerror="this.onerror=null;this.style.visibility='hidden'">
-        <div class="search-dropdown-info">
-          <div class="search-dropdown-title">${escapeHTML(displayName)}</div>
-          <div class="search-dropdown-subtitle">${escapeHTML(alternateName)}</div>
-          ${statsHTML}
-        </div>
-      `;
-      li.addEventListener('click', () => {
-        guessInput.value = '';
-        guessDropdown.style.display = 'none';
-        selectCardForGuess(card);
-      });
-      guessDropdown.appendChild(li);
-    });
-  } else {
-    guessDropdown.style.display = 'none';
-  }
-});
-
-// Close dropdown on outside click
-document.addEventListener('click', (e) => {
-  if (!guessInput.contains(e.target) && !guessDropdown.contains(e.target)) {
-    guessDropdown.style.display = 'none';
-  }
-});
+const cardSearch = bindCardSearch({ input: guessInput, list: guessDropdown, cards: allCards,
+  onSelect: selectCardForGuess, prefix: 'guess', limit: 50 });
 
 function submitGuess(guessCard) {
   if (!targetCard || gameWon || history.some(row => !row.isHint && row.card.id === guessCard.id)) return;
@@ -260,32 +200,28 @@ function submitGuess(guessCard) {
   attemptCountEl.textContent = attempts;
   
   const feedback = getGuessFeedback(guessCard, targetCard);
-  const result = { card: guessCard, ...feedback.matches, frame: feedback.matches.frameType, won: feedback.won, systemHints: [...systemRevealedKeys] };
+  const result = { card: guessCard, ...feedback };
   gameWon = feedback.won;
 
-  // Auto-reveal matching stats
-  if (result.frame) revealedHints.frameType = true;
-  if (result.attribute) revealedHints.attribute = true;
-  if (result.level) revealedHints.level = true;
-  if (result.race) revealedHints.race = true;
-  if (result.atk) revealedHints.atk = true;
-  if (result.def) revealedHints.def = true;
-  
+  for (const stat of statKeys) if (feedback.matches[stat]) revealedHints[stat] = true;
+  if (!feedback.won && statKeys.every(stat => feedback.matches[stat])) {
+    showPlayMessage('play.partialMatch', false);
+  }
+
   history.unshift(result); // Add to top of history
   updateHintUI(); // Refresh revealed information boxes on top
   renderHistory();
   updateCandidates();
   
-  // Check win condition (all 6 stats match)
-  const isWin = result.frame && result.attribute && result.level && result.race && result.atk && result.def;
-  
-  if (isWin) {
-    showVictory(guessCard);
+  guessInput.focus({ preventScroll: true });
+  if (result.won) {
+    renderVictory(guessCard);
+    victoryModal.showModal();
   }
 
-  // Scroll to guess history in the background so it's visible when the modal closes
+  // Keep the outcome in view without moving the page behind the win dialog.
   const target = document.getElementById('historySection');
-  if (target) {
+  if (target && !result.won) {
     setTimeout(() => {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 100);
@@ -293,113 +229,65 @@ function submitGuess(guessCard) {
 }
 
 function updateCandidates() {
-  // Build a unified hints array from the game state, using the same format as main.js
-  const gameHints = [];
-  
-  // 1. System-revealed hints → 'direct' type (exact match with target)
-  for (const key of statKeys.filter(stat => revealedHints[stat])) {
-    gameHints.push({
-      type: 'direct',
-      stat: key,
-      isCorrect: true,
-      value: key === 'level' ? getTargetRulesLevel(targetCard) : targetCard[key],
-      isExact: true
-    });
-  }
-  
-  // 2. Guess history → 'guess' type (game-rule partial matching)
-  for (const g of history) {
-    if (g.isHint) continue;
-    
-    const guessCard = g.card;
-    const statMappings = [
-      { stat: 'frameType', isCorrect: g.frame, value: guessCard.frameType },
-      { stat: 'attribute', isCorrect: g.attribute, value: guessCard.attribute },
-      { stat: 'level', isCorrect: g.level, value: guessCard.validLevels || getValidLevels(guessCard) },
-      { stat: 'race', isCorrect: g.race, value: guessCard.race },
-      { stat: 'atk', isCorrect: g.atk, value: guessCard.atk },
-      { stat: 'def', isCorrect: g.def, value: guessCard.def }
-    ];
-    
-    for (const m of statMappings) {
-      gameHints.push({
-        type: 'guess',
-        stat: m.stat,
-        isCorrect: m.isCorrect,
-        value: m.value
-      });
-    }
-  }
-  
+  const gameHints = history.flatMap((row, index) => row.isHint
+    ? [{ type: 'direct', stat: row.key, isCorrect: true, value: getRevealedValue(targetCard, row.key) }]
+    : hintsFromFeedback(row.card, row, String(index)));
   candidates = filterCandidatesByHints(allCards, gameHints);
+  candidateLimit = PAGE_SIZE;
   renderCandidates();
 }
 
-function renderCandidates() {
+candidateSearch.addEventListener('input', () => {
+  candidateLimit = PAGE_SIZE;
+  renderCandidates();
+});
+showMore.addEventListener('click', () => {
+  candidateLimit += PAGE_SIZE;
+  renderCandidates(true);
+});
+
+function renderCandidates(append = false) {
   candidateCount.textContent = t('common.cardCount', { count: candidates.length });
-  candidateGrid.innerHTML = '';
-  
-  // Limit to 48 for performance (aligns with 6 columns)
-  const displayList = candidates.slice(0, 48);
-  
+  const list = searchCards(candidates, candidateSearch.value);
+  const shown = Math.min(candidateLimit, list.length);
+  candidateStatus.textContent = list.length ? t('main.visibleCount', { count: shown, total: list.length })
+    : t('dynamic.nameNotFound');
+  showMore.hidden = shown >= list.length;
+  showMore.textContent = t('main.showMore', { count: Math.min(PAGE_SIZE, list.length - shown) });
+  if (!append) {
+    candidateGrid.replaceChildren();
+    candidateGrid.scrollTop = 0;
+  }
+  const start = candidateGrid.childElementCount;
+  const displayList = list.slice(start, shown);
+
   displayList.forEach(card => {
-    const cardEl = document.createElement('div');
+    const cardEl = document.createElement('button');
+    cardEl.type = 'button';
+    cardEl.dataset.cardId = card.id;
     cardEl.className = 'candidate-card';
     
     const imgUrl = escapeHTML(card.image_url || '');
     const displayName = localizeCardName(card);
-    const levelLabel = card.frameType === 'link' ? 'Lnk' : (card.frameType.startsWith('xyz') ? 'Rk' : 'Lv');
-    const lvText = getTargetRulesLevel(card) != null ? `${levelLabel}.${getTargetRulesLevel(card)}` : '';
-    const attrText = translateAttribute(card.attribute) || '';
-    const atkText = formatStat(card.atk);
-    const defText = formatStat(card.def);
-    
     cardEl.innerHTML = `
-      <img src="${imgUrl}" alt="${escapeHTML(displayName)}" loading="lazy" onerror="this.onerror=null;this.style.visibility='hidden'">
-      <div class="candidate-name" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</div>
-      <div class="candidate-stats">
-        <div class="candidate-stats-row">
-          <span class="stat-badge frame-${card.frameType.toLowerCase().replace('_pendulum', '')}" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;">${escapeHTML(translateFrame(card.frameType))}</span>
-        </div>
-        <div class="candidate-stats-row">
-          ${attrText ? `<span class="stat-badge attr" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;">${escapeHTML(attrText)}</span>` : ''}
-          ${lvText ? `<span class="stat-badge level" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;">${lvText}</span>` : ''}
-        </div>
-        <div class="candidate-stats-row">
-          <span class="stat-badge race" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;">${escapeHTML(translateRace(card.race) || '-')}</span>
-        </div>
-        <div class="candidate-stats-atkdef">⚔️ ${atkText} / 🛡️ ${defText}</div>
-      </div>
+      <img src="${imgUrl}" alt="" loading="lazy">
+      <span class="candidate-name" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</span>
+      ${renderCardSummary(card)}
     `;
-    
+
     cardEl.addEventListener('click', () => {
+      cardEl.focus({ preventScroll: true });
       selectCardForGuess(card);
     });
     
     candidateGrid.appendChild(cardEl);
   });
-}
-
-function getHintText(key, card) {
-  let val = key === 'level' ? getTargetRulesLevel(card) : card[key];
-  if (key === 'frameType') {
-    return `${t('stats.frameType')}: ${translateFrame(val)}`;
-  } else if (key === 'attribute') {
-    return `${t('stats.attribute')}: ${translateAttribute(val)}`;
-  } else if (key === 'level') {
-    return `${t('stats.level')}: ${val}`;
-  } else if (key === 'race') {
-    return `${t('stats.race')}: ${translateRace(val)}`;
-  } else if (key === 'atk') {
-    return `${t('stats.atk')}: ${formatStat(val)}`;
-  } else if (key === 'def') {
-    return `${t('stats.def')}: ${formatStat(val)}`;
-  }
-  return '';
+  if (append) candidateGrid.children[start]?.focus();
 }
 
 function getEquivalentCards(target) {
-  return allCards.filter(card => card.id !== target.id && getGuessFeedback(card, target).won);
+  const key = getAnswerKey(target);
+  return allCards.filter(card => card.id !== target.id && getAnswerKey(card) === key);
 }
 
 function rebuildGameStateFromHistory() {
@@ -407,24 +295,22 @@ function rebuildGameStateFromHistory() {
   hintUseCount = 0;
   gameWon = false;
   statKeys.forEach(k => revealedHints[k] = false);
-  systemRevealedKeys = [];
   
+  showPlayMessage('');
   // Rebuild in chronological order: oldest to newest
   // history is [latest, ..., oldest]
   for (let i = history.length - 1; i >= 0; i--) {
     const row = history[i];
     if (row.isHint) {
       revealedHints[row.key] = true;
-      systemRevealedKeys.push(row.key);
       if (row.hintType === 'random') {
         hintUseCount++;
       }
     } else {
       attempts++;
       
-      const feedback = getGuessFeedback(row.card, targetCard);
-      for (const stat of statKeys) if (feedback.matches[stat]) revealedHints[stat] = true;
-      gameWon ||= feedback.won;
+      for (const stat of statKeys) if (row.matches[stat]) revealedHints[stat] = true;
+      gameWon ||= row.won;
     }
   }
   
@@ -441,95 +327,67 @@ function renderHistory() {
   
   history.forEach(row => {
     const tr = document.createElement('tr');
+    if (row.isHint) tr.className = 'history-hint';
     
     // Image cell
     const imgTd = document.createElement('td');
-    imgTd.style.padding = '0.5rem';
-    imgTd.style.borderBottom = '1px solid var(--accent-blue)';
-    imgTd.style.textAlign = 'center';
     
     if (row.isHint) {
-      imgTd.innerHTML = `<span style="font-size: 1.2rem;">💡</span>`;
+      imgTd.innerHTML = '<span aria-hidden="true">💡</span>';
     } else {
       const imgUrl = escapeHTML(row.card.image_url || '');
-      imgTd.innerHTML = `<img src="${imgUrl}" alt="card" style="width: 40px; border-radius: 3px;" loading="lazy" onerror="this.onerror=null;this.style.visibility='hidden'">`;
+      imgTd.innerHTML = `<img src="${imgUrl}" alt="" style="width: 40px; border-radius: 3px;" loading="lazy">`;
     }
     tr.appendChild(imgTd);
     
     // Name cell
-    const nameTd = document.createElement('td');
+    const nameTd = document.createElement('th');
+    nameTd.scope = 'row';
     nameTd.textContent = row.isHint
       ? t(row.hintType === 'initial' ? 'dynamic.initialHintRow' : 'dynamic.randomHintRow')
       : localizeCardName(row.card);
-    nameTd.style.padding = '0.75rem';
-    nameTd.style.borderBottom = '1px solid var(--accent-blue)';
-    if (row.isHint) {
-      nameTd.style.fontWeight = 'bold';
-      nameTd.style.color = 'var(--accent-gold)';
-    }
     tr.appendChild(nameTd);
     
-    // Cell helper for normal guess cells
-    const makeCell = (value, isMatch) => {
-      const td = document.createElement('td');
-      td.textContent = getStatDisplay(value);
-      td.style.padding = '0.75rem';
-      td.style.borderBottom = '1px solid var(--accent-blue)';
-      td.style.backgroundColor = isMatch ? 'rgba(46, 204, 113, 0.2)' : 'rgba(231, 76, 60, 0.2)';
-      td.style.color = isMatch ? '#2ecc71' : '#e74c3c';
-      td.style.fontWeight = 'bold';
-      return td;
+    // A green O may have revealed a different full frame or rules level.
+    const display = (card, stat) => {
+      const value = getRevealedValue(card, stat);
+      if (stat === 'frameType') return translateFrame(value);
+      if (stat === 'attribute') return translateAttribute(value);
+      if (stat === 'race') return translateRace(value);
+      return formatStat(value);
     };
-    
-    // Cell helper for hint cells
-    const makeHintCell = (value, isRevealedStat) => {
+    for (const stat of ['frameType', 'attribute', 'level', 'race', 'atk', 'def']) {
       const td = document.createElement('td');
-      td.textContent = isRevealedStat ? getStatDisplay(value) : '-';
-      td.style.padding = '0.75rem';
-      td.style.borderBottom = '1px solid var(--accent-blue)';
-      if (isRevealedStat) {
-        td.style.backgroundColor = 'rgba(46, 204, 113, 0.2)';
-        td.style.color = '#2ecc71';
-        td.style.fontWeight = 'bold';
+      td.dataset.label = t('stats.' + stat);
+      if (row.isHint) {
+        td.textContent = row.key === stat ? display(targetCard, stat) : '–';
+        if (row.key === stat) td.className = 'is-match';
       } else {
-        td.style.color = 'var(--text-muted)';
-        td.style.opacity = '0.5';
+        const hit = row.matches[stat];
+        const guess = display(row.card, stat);
+        const actual = display(targetCard, stat);
+        td.className = hit ? 'is-match' : 'is-miss';
+        td.textContent = `${hit ? 'O' : 'X'} · ${guess}`;
+        if (hit && actual !== guess) {
+          const reveal = document.createElement('small');
+          reveal.textContent = t('play.historyReveal', { value: actual });
+          td.append(reveal);
+        }
       }
-      return td;
-    };
-    
-    if (row.isHint) {
-      tr.appendChild(makeHintCell(translateFrame(targetCard.frameType), row.key === 'frameType'));
-      tr.appendChild(makeHintCell(translateAttribute(targetCard.attribute), row.key === 'attribute'));
-      tr.appendChild(makeHintCell(getTargetRulesLevel(targetCard), row.key === 'level'));
-      tr.appendChild(makeHintCell(translateRace(targetCard.race), row.key === 'race'));
-      tr.appendChild(makeHintCell(targetCard.atk, row.key === 'atk'));
-      tr.appendChild(makeHintCell(targetCard.def, row.key === 'def'));
-    } else {
-      tr.appendChild(makeCell(translateFrame(row.card.frameType), row.frame));
-      tr.appendChild(makeCell(translateAttribute(row.card.attribute), row.attribute));
-      tr.appendChild(makeCell(getTargetRulesLevel(row.card), row.level));
-      tr.appendChild(makeCell(translateRace(row.card.race), row.race));
-      tr.appendChild(makeCell(row.card.atk, row.atk));
-      tr.appendChild(makeCell(row.card.def, row.def));
+      tr.append(td);
     }
-    
-    // Action cell (9th column)
+
+    // The initial hint cannot be undone.
     const actionTd = document.createElement('td');
-    actionTd.style.padding = '0.75rem';
-    actionTd.style.borderBottom = '1px solid var(--accent-blue)';
-    actionTd.style.textAlign = 'center';
     
     if (row.isHint && row.hintType === 'initial') {
-      actionTd.textContent = '-';
-      actionTd.style.color = 'var(--text-muted)';
-      actionTd.style.opacity = '0.5';
+      actionTd.textContent = '–';
     } else {
       const delBtn = document.createElement('button');
       delBtn.className = 'btn-delete-history';
-      delBtn.innerHTML = '❌';
-      delBtn.setAttribute('aria-label', t('dynamic.cancelInput'));
-      delBtn.style = 'background: none; border: none; color: #ef4444; cursor: pointer; padding: 0 0.5rem; font-size: 1rem;';
+      delBtn.type = 'button';
+      delBtn.textContent = t('common.cancel');
+      delBtn.setAttribute('aria-label', nameTd.textContent + ' · ' + t('common.cancel'));
       delBtn.onclick = () => {
         const index = history.indexOf(row);
         if (index > -1) {
@@ -545,7 +403,7 @@ function renderHistory() {
   });
 }
 
-function showVictory(guessCard) {
+function renderVictory(guessCard) {
   const equivalentCards = getEquivalentCards(targetCard);
   
   victoryMsg.innerHTML = t('dynamic.victoryStats', { attempts, hints: hintUseCount });
@@ -576,13 +434,13 @@ function showVictory(guessCard) {
           const borderStyle = isMyGuess 
             ? 'border: 2px solid #2ecc71; box-shadow: 0 0 10px rgba(46, 204, 113, 0.6);' 
             : 'border: 1px solid var(--border);';
-          const nameColor = isMyGuess ? '#2ecc71' : '#f8fafc';
+          const nameColor = isMyGuess ? 'var(--match-text)' : 'var(--text-main)';
           const nameWeight = isMyGuess ? 'bold' : 'normal';
           
           const displayName = localizeCardName(c);
           return `
             <div style="text-align: center; width: 75px;">
-              <img src="${escapeHTML(c.image_url || '')}" alt="${escapeHTML(displayName)}" onerror="this.onerror=null;this.style.visibility='hidden'" style="width: 55px; border-radius: 4px; ${borderStyle}">
+              <img src="${escapeHTML(c.image_url || '')}" alt="${escapeHTML(displayName)}" style="width: 55px; border-radius: 4px; ${borderStyle}">
               <div style="font-size: 0.65rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 0.15rem; color: ${nameColor}; font-weight: ${nameWeight};" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</div>
             </div>
           `;
@@ -591,25 +449,25 @@ function showVictory(guessCard) {
     `;
     container.appendChild(othersDiv);
   }
-  
-  victoryModal.style.display = 'flex';
+
 }
 
 // Event Listeners
 startGameBtn.addEventListener('click', initGame);
-closeVictoryBtn.addEventListener('click', () => {
-  victoryModal.style.display = 'none';
-});
-restartGameBtn.addEventListener('click', () => {
-  victoryModal.style.display = 'none';
-  initGame();
+victoryModal.addEventListener('submit', event => {
+  event.preventDefault();
+  victoryModal.close();
+  if (event.submitter?.value === 'restart') {
+    initGame();
+    startGameBtn.focus();
+  }
 });
 if (undoGuessBtn) {
   undoGuessBtn.addEventListener('click', () => {
     if (history.length === 0) return;
     const latest = history[0];
     if (latest.isHint && latest.hintType === 'initial') {
-      showPlayMessage(t('dynamic.initialUndoBlocked'));
+      showPlayMessage('dynamic.initialUndoBlocked');
       return;
     }
     history.shift();
@@ -620,7 +478,6 @@ if (undoGuessBtn) {
 function loadGameDatabase() {
   startGameBtn.disabled = true;
   startGameBtn.textContent = t('play.loadingData');
-  allCards = rawCards.filter(c => c.frameType !== 'spell' && c.frameType !== 'trap');
   renderDataStatus(dataGeneratedAt);
 
   // Pre-calculate valid levels
@@ -632,5 +489,20 @@ function loadGameDatabase() {
   startGameBtn.textContent = t('play.startRandom');
 }
 
-// Init database
+initializeI18n(() => {
+  refreshTheme();
+  renderDataStatus(dataGeneratedAt);
+  showPlayMessage(noticeKey, false);
+  if (!targetCard) return;
+  startGameBtn.textContent = t('play.restartRandom');
+  updateHintUI();
+  const scroll = candidateGrid.scrollTop;
+  renderCandidates();
+  candidateGrid.scrollTop = scroll;
+  renderHistory();
+  cardSearch.refresh();
+  if (confirmModal.open) renderConfirmation();
+  if (victoryModal.open) renderVictory(history.find(row => row.won)?.card);
+});
+const refreshTheme = initializeTheme();
 loadGameDatabase();

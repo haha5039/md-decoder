@@ -1,6 +1,5 @@
 import { createSolver, sortScores, chooseCriteria } from './solver.js';
 import { filterCandidatesByHints, getRevealedValue, STAT_KEYS, getGuessFeedback, hintsFromFeedback } from './utils.js';
-import { applyAutomaticMatches } from './session.js';
 
 export function makeScenarios(cards, count = 12, seed = 20260926) {
   let state = seed >>> 0;
@@ -34,12 +33,10 @@ export function simulateScenario(cards, solve, { target, initialStat }, criteria
     used.push(guess.id);
     const feedback = getGuessFeedback(guess, target);
     if (feedback.won) return { success: true, eliminated: false, attempts: attempt, durationMs };
-    const judgmentHints = hintsFromFeedback(guess, feedback, String(attempt)).filter(hint => hint.type === 'guess');
-    hints.push(...applyAutomaticMatches(judgmentHints, [guess], {
-      revealedFrames: feedback.matches.frameType ? { [String(attempt)]: feedback.revealed.frameType } : {}
-    }));
+    hints.push(...hintsFromFeedback(guess, feedback, String(attempt)));
   }
-  return { success: false, eliminated: false, attempts: limit, durationMs };
+  const eliminated = !filterCandidatesByHints(cards, hints).some(card => card.id === target.id);
+  return { success: false, eliminated, attempts: limit, durationMs };
 }
 
 export function evaluateStrategies(cards, { count = 12, seed = 20260926, criteria = ['adaptive'], limit = 8 } = {}) {

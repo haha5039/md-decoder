@@ -21,6 +21,7 @@ export const ruleCards = [
     [41522092, 'Number F0: Utopic Future Zexal', 0, 0],
     [52653092, 'Number S0: Utopic ZEXAL', -1, -1]
   ].map(([id, nameEn, atk, def]) => makeCard(id, { nameEn, type: 'XYZ Monster', frameType: 'xyz', level: 0, attribute: 'LIGHT', race: 'Warrior', atk, def })),
+  makeCard(52085072, { nameEn: 'Dystopia the Despondent', level: 12, race: 'Fiend', atk: 5000, def: 5000 }),
   makeCard(1686814, { nameEn: 'Ultimaya Tzolkin', type: 'Synchro Monster', frameType: 'synchro', level: 0, atk: 0, def: 0 }),
   makeCard(90884403, { nameEn: 'Phantasmal Lord Ultimitl Bishbaalkin', type: 'Synchro Monster', frameType: 'synchro', level: 0, atk: 0, def: 0 })
 ];

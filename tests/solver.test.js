@@ -9,24 +9,22 @@ const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-1
 
 // Deliberately simple reference model, independent of bit packing and profile compression.
 function reference(guess, targets, guesses) {
-  const buckets = new Map(); let wins = 0; let eliminated = 0;
+  const buckets = new Map(); let wins = 0;
   for (const target of targets) {
     const result = getGuessFeedback(guess, target);
     if (result.won) { wins++; continue; }
-    const survives = !result.matches.level || getTargetRulesLevel(target) === getTargetRulesLevel(guess);
-    if (!survives) { eliminated++; continue; }
-    const key = JSON.stringify([result.matches, result.matches.frameType ? target.frameType : null]);
+    const key = JSON.stringify([result.matches, result.revealed]);
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key).push(target);
   }
   const counts = [...buckets.values()].map(bucket => bucket.length);
   let two = wins;
   for (const bucket of buckets.values()) two += Math.max(0, ...guesses.map(next => bucket.filter(target => getGuessFeedback(next, target).won).length));
-  const outcomes = [...counts, wins, eliminated].filter(Boolean);
+  const outcomes = [...counts, wins].filter(Boolean);
   return { entropy: -outcomes.reduce((sum, n) => sum + n / targets.length * Math.log2(n / targets.length), 0),
-    expectedRemaining: (counts.reduce((sum, n) => sum + n * n, 0) + eliminated * targets.length) / targets.length,
-    minimax: eliminated ? targets.length : Math.max(0, ...counts), oneShotProb: wins / targets.length,
-    twoShotProb: two / targets.length, eliminationProb: eliminated / targets.length };
+    expectedRemaining: (counts.reduce((sum, n) => sum + n * n, 0)) / targets.length,
+    minimax: Math.max(0, ...counts), oneShotProb: wins / targets.length,
+    twoShotProb: two / targets.length };
 }
 
 test('two distinct targets: 50% now, 100% within two submissions', () => {
@@ -39,11 +37,12 @@ test('identical O/X outcomes split when different full frames are revealed', () 
   const cards = [card(1, { frameType: 'fusion', atk: 0 }), card(2, { frameType: 'fusion' }), card(3, { frameType: 'fusion_pendulum' })];
   const result = createSolver(cards)({ candidateIds: [2, 3] });
   const score = result.scouts.find(score => score.card.id === 1);
-  close(score.entropy, 1); close(score.expectedRemaining, 1); close(score.twoShotProb, 1); close(score.eliminationProb, 0);
+  close(score.entropy, 1); close(score.expectedRemaining, 1); close(score.twoShotProb, 1);
 });
 
 test('optimized metrics equal exhaustive reference including duplicates and Pendulum overlaps', () => {
   const cards = [card(1, { frameType: 'fusion' }), card(2, { frameType: 'fusion_pendulum' }), card(3, { frameType: 'synchro_pendulum' }), card(4, { frameType: 'synchro' }), card(5, { atk: 0 }), card(6, { frameType: 'fusion' })];
+  cards.push(...ruleCards.filter(card => [1686814, 65305468, 52085072].includes(card.id)));
   const targets = cards.filter(card => card.id !== 5);
   const result = createSolver(cards)({ candidateIds: targets.map(card => card.id) });
   for (const score of [...result.snipes, ...result.scouts]) {
@@ -51,7 +50,7 @@ test('optimized metrics equal exhaustive reference including duplicates and Pend
     for (const key of Object.keys(expected)) close(score[key], expected[key]);
   }
   const group = result.snipes.find(score => score.card.id === 1);
-  close(group.oneShotProb, 2 / 5);
+  close(group.oneShotProb, 2 / targets.length);
 });
 
 test('different IDs require identical full stats to be accepted; exclude submitted IDs', () => {
@@ -87,7 +86,7 @@ test('six positive partial-frame results remain a failure branch requiring the c
   assert.deepEqual(result.snipes.map(score => score.card.id), [1]);
   for (const scout of result.scouts) {
     close(scout.oneShotProb, 0); close(scout.expectedRemaining, 1);
-    close(scout.twoShotProb, 1); close(scout.eliminationProb, 0);
+    close(scout.twoShotProb, 1);
   }
 });
 
@@ -292,6 +291,25 @@ test('known rules exceptions use correct identities and retain printed zero', ()
   const feedback = getGuessFeedback(future, tzolkin);
   assert.equal(feedback.matches.level, true); assert.equal(feedback.revealed.level, 12);
   assert.ok(filterCandidatesByHints([tzolkin, future], hintsFromFeedback(future, feedback, 'guess')).includes(tzolkin));
+});
+
+test('special level results preserve the official answer and split actual public levels', () => {
+  const [future, tzolkin, dystopia] = [65305468, 1686814, 52085072]
+    .map(id => ruleCards.find(card => card.id === id));
+  for (const [guess, target] of [[future, tzolkin], [dystopia, tzolkin], [tzolkin, dystopia]]) {
+    const feedback = getGuessFeedback(guess, target);
+    assert.equal(feedback.matches.level, true);
+    assert.equal(feedback.revealed.level, 12);
+    assert.ok(filterCandidatesByHints([future, tzolkin, dystopia], hintsFromFeedback(guess, feedback, 'g')).includes(target));
+  }
+  const ordinaryRankOne = { ...tzolkin, id: 77, level: 1 };
+  const cards = [future, tzolkin, ordinaryRankOne];
+  for (const targets of [[future, tzolkin], cards]) {
+    const result = createSolver(cards)({ candidateIds: targets.map(card => card.id), attempts: 2 });
+    const first = result.snipes.find(score => score.card.id === future.id);
+    close(first.twoShotProb, 1);
+    close(first.expectedRemaining, (targets.length - 1) / targets.length);
+  }
 });
 
 test('feedback replay keeps every rule-example target for every rule-example guess', () => {

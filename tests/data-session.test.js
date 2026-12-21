@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isCardDecoderEligible, mergeMasterDuelCards, normalizeCards, validateCards } from '../src/data.js';
-import { applyAutomaticMatches, budget, consumeAttempt, createBatchId, initialHintAvailable, recordDirectHints, nextChallenge, parseStatInput, removeInputBatch, restoreSession, saveSession, hasSolvedGuess } from '../src/session.js';
-import { escapeHTML, getGuessFeedback, hintsFromFeedback } from '../src/utils.js';
+import { addJudgmentReveals, getPublicLevelOptions, budget, consumeAttempt, createBatchId, initialHintAvailable, recordDirectHints, nextChallenge, parseStatInput, removeInputBatch, restoreSession, saveSession, hasSolvedGuess } from '../src/session.js';
+import { filterCandidatesByHints, escapeHTML, getGuessFeedback, hintsFromFeedback } from '../src/utils.js';
 import { ATTRIBUTE_ORDER, FRAME_ORDER, RACE_ORDER, localizeCardName, setLocale, t } from '../src/i18n.js';
 
 const api = { id: 1, name: 'Card', type: 'Effect Monster', frameType: 'effect', attribute: 'DARK', level: 0, race: 'Dragon', atk: -1, def: 0 };
@@ -168,7 +168,7 @@ test('multi-property input includes only one initial free property and remains r
 });
 
 test('bonus revelations and automatic guess matches do not consume the initial free recording', () => {
-  const automatic = applyAutomaticMatches([{ type: 'guess', stat: 'frameType', isCorrect: true, cardId: 1, batchId: 'guess' }], [api]);
+  const automatic = addJudgmentReveals([{ type: 'guess', stat: 'frameType', isCorrect: true, cardId: 1, batchId: 'guess' }], { frameType: 'effect' });
   assert.equal(initialHintAvailable(automatic), true);
   const bonus = recordDirectHints(automatic, [direct('atk', 1000, 'bonus')], 2, { bonus: true });
   assert.equal(bonus.remaining, 2); assert.equal(initialHintAvailable(bonus.hints), true);
@@ -207,7 +207,9 @@ test('sessions round-trip and storage failure or removed cards are handled', () 
   const values = new Map(); const storage = { setItem: (key, value) => values.set(key, value), getItem: key => values.get(key) };
   const saved = { hints: [{ type: 'guess', stat: 'level', value: [4], isCorrect: true, cardId: 1, batchId: 'a' }], attempts: 3, remainingHints: 2, problems: 1 };
   assert.equal(saveSession(storage, saved), true); assert.deepEqual(restoreSession(storage, [api]), saved);
-  assert.equal(restoreSession(storage, []), null);
+  assert.deepEqual(restoreSession(storage, []), {
+    ...saved, hints: [], migrated: true, skippedGuesses: 1
+  });
   assert.equal(saveSession({ setItem() { throw new Error('quota'); } }, saved), false);
 });
 
@@ -254,15 +256,53 @@ test('next challenge preserves resources and decreases remaining problems', () =
   assert.equal(nextChallenge({ attempts: 0, remainingHints: 0, problems: 1 }).problems, 1);
 });
 
-test('only level is automatic; a frame match does not invent an exact frame', () => {
-  const card = { ...api, id: 7, frameType: 'effect', level: 2 };
-  const batch = [
-    { type: 'guess', stat: 'frameType', value: 'effect', isCorrect: true, cardId: 7, batchId: 'g' },
-    { type: 'guess', stat: 'level', value: [2], isCorrect: true, cardId: 7, batchId: 'g' }
-  ];
-  const completed = applyAutomaticMatches(batch, [card]);
-  assert.equal(completed.some(hint => hint.type === 'direct' && hint.stat === 'frameType'), false);
-  assert.ok(completed.some(hint => hint.supplemental && hint.stat === 'level' && hint.value === 2));
+test('a level O keeps every possible public value until a judgment identifies one', () => {
+  const future = { ...api, id: 65305468, level: 0, frameType: 'xyz' };
+  const tzolkin = { ...api, id: 1686814, level: 0, frameType: 'synchro' };
+  const one = { ...api, id: 7, level: 1, frameType: 'synchro' };
+  const batch = hintsFromFeedback(future, getGuessFeedback(future, tzolkin), 'g')
+    .filter(hint => hint.type === 'guess');
+  assert.deepEqual(getPublicLevelOptions([future, tzolkin, one], batch), [1, 12]);
+  assert.deepEqual(getPublicLevelOptions([future, tzolkin], batch), [12]);
+  assert.deepEqual(filterCandidatesByHints([future, tzolkin, one], addJudgmentReveals(batch, { level: 12 })), [tzolkin]);
+});
+
+test('legacy and missing-card recovery preserves manual clues and remaining resources', () => {
+  const future = { ...api, id: 65305468, level: 0, frameType: 'xyz' };
+  const tzolkin = { ...api, id: 1686814, level: 0, frameType: 'synchro' };
+  const one = { ...api, id: 7, level: 1, frameType: 'synchro' };
+  const batch = hintsFromFeedback(future, getGuessFeedback(future, tzolkin), 'g')
+    .filter(hint => hint.type === 'guess');
+  const stored = {
+    hints: [
+      direct('attribute', api.attribute, 'initial'),
+      ...batch,
+      { ...direct('level', 1, 'g'), automatic: true, supplemental: true },
+      { ...batch[0], cardId: 999, batchId: 'gone', attemptCost: 1 }
+    ],
+    attempts: 13, remainingHints: 7, problems: 3
+  };
+  const storage = { getItem: () => JSON.stringify(stored) };
+  const restored = restoreSession(storage, [future, tzolkin, one]);
+  assert.deepEqual(restored, {
+    hints: stored.hints.slice(0, 7), attempts: 13, remainingHints: 7,
+    problems: 3, migrated: true, skippedGuesses: 1
+  });
+  assert.deepEqual(getPublicLevelOptions([future, tzolkin, one], restored.hints), [1, 12]);
+  assert.equal(hasSolvedGuess(restored.hints, [future, tzolkin, one]), false);
+  const level = { ...direct('level', 12, 'g'), source: 'judgment', supplemental: true };
+  const completed = recordDirectHints(restored.hints, [level], restored.remainingHints);
+  assert.equal(completed.cost, 0);
+  assert.deepEqual(filterCandidatesByHints([future, tzolkin, one], [...restored.hints, ...completed.hints]), [tzolkin]);
+});
+
+test('a bonus hint records exactly one new property with no deduction or refund', () => {
+  const additions = [direct('atk', 1000, 'bonus'), direct('def', 0, 'bonus')];
+  assert.throws(() => recordDirectHints([], additions, 2, { bonus: true }));
+  const bonus = recordDirectHints([], additions.slice(0, 1), 2, { bonus: true });
+  assert.equal(bonus.remaining, 2);
+  assert.equal(bonus.hints[0].hintKind, 'bonus');
+  assert.equal(removeInputBatch(bonus.hints, 'bonus').hintsRefund, 0);
 });
 
 test('restoring a session drops generated frame assumptions and retains actual revealed frames', () => {

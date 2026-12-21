@@ -8,13 +8,20 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     strictPort: true,
-    allowedHosts: true, // Allow all hosts for reverse proxy / ngrok
+    fs: {
+      deny: [
+        // Defining deny replaces Vite's defaults.
+        '.env', '.env.*', '*.{crt,pem,key,p12,pfx,cer,der}', '.npmrc', '.yarnrc.yml', '**/.git/**',
+        '**/AGENTS.md', '**/.local/**', '*.local', '*.{keystore,jks}',
+        '**/{diagnostics,device-verification,adb-logs,crash-reports,screenshots}/**',
+      ],
+    },
   },
   build: {
     rollupOptions: {
       input: {
-        main: resolve(__dirname, 'index.html'),
-        play: resolve(__dirname, 'play.html')
+        main: resolve(import.meta.dirname, 'index.html'),
+        play: resolve(import.meta.dirname, 'play.html')
       }
     }
   }

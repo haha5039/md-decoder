@@ -1,20 +1,18 @@
-import './style.css'
-import { allCards as rawCards, dataGeneratedAt } from './cards_data.js'
-import { getValidLevels, renderCardStatsHTML, translateAttribute, translateFrame, translateRace, getTargetRulesLevel, filterCandidatesByHints, escapeHTML, formatStat } from './utils.js'
-import { ATTRIBUTE_ORDER, FRAME_ORDER, RACE_ORDER, alternateCardName, initializeI18n, localizeCardName, populateLocalizedSelect, t } from './i18n.js';
+import './style.css';
+import { monsterCards as allCards, dataGeneratedAt } from './cards_data.js';
+import { renderCardSummary, getAnswerKey, getValidLevels, translateAttribute, translateFrame, translateRace, getTargetRulesLevel, filterCandidatesByHints, escapeHTML, formatStat } from './utils.js';
+import { ATTRIBUTE_ORDER, FRAME_ORDER, RACE_ORDER, initializeI18n, localizeCardName, populateLocalizedSelect, t } from './i18n.js';
 import { initializeTheme } from './theme.js';
+import './card-images.js';
+import { bindCardSearch, searchCards } from './card-search.js';
 
-import { allocateAttempts, sortScores, distinctScores, TWO_TURN_LIMIT, chooseCriteria, recommendHintUse } from './solver.js';
+import { rankRecommendations, matchChances, previewFollowUps } from './strategy.js';
+import { allocateAttempts, chooseCriteria, recommendHintUse } from './solver.js';
 import { renderDataStatus } from './data-status.js';
 import { formatHintAdvice } from './hint-advice.js';
 import { getFrameInput } from './frame-result.js';
-import { applyAutomaticMatches, budget, consumeAttempt, createBatchId, recordDirectHints, nextChallenge, parseStatInput, removeInputBatch, saveSession, restoreSession, hasSolvedGuess } from './session.js';
+import { addJudgmentReveals, getPublicLevelOptions, budget, consumeAttempt, createBatchId, recordDirectHints, nextChallenge, parseStatInput, removeInputBatch, saveSession, restoreSession, hasSolvedGuess } from './session.js';
 
-let allCards = [];
-
-const initialStrategyHTML = () => `
-  <p class="strategy-summary">${t('dynamic.readyBody')}</p>
-`;
 
 // State
 let candidates = [];
@@ -22,16 +20,17 @@ let hints = []; // Array of { type: 'guess'|'direct', stat, isCorrect, value, ca
 let selectedCard = null;
 let framePendulum = false;
 let frameKindChoice = null;
-let frameResult = null;
+let levelChoice = null;
 let calculatedResults = null;
+let ranked = null;
+let answerCount = 0;
 let activeCriteria = 'entropy';
 let manualCriteria = false;
-let calculationBudget = 0;
+let calculating = false;
 let solverWorker = null;
 let calculationId = 0;
 const CANDIDATE_PAGE_SIZE = 60;
 let candidateLimit = CANDIDATE_PAGE_SIZE;
-const CURRENT_EVENT_CARD_TOTAL = 9058;
 
 // DOM Elements
 const searchInput = document.getElementById('cardSearch');
@@ -47,6 +46,12 @@ const judgmentProgress = document.getElementById('judgmentProgress');
 const candidatesCount = document.getElementById('candidatesCount');
 const visibleCandidatesCount = document.getElementById('visibleCandidatesCount');
 const candidateList = document.getElementById('candidateList');
+const candidateSearch = document.getElementById('candidateSearch');
+const showMoreCandidates = document.getElementById('showMoreCandidates');
+const moveDetails = document.getElementById('moveDetails');
+const nextMove = document.getElementById('nextMove');
+const cardsById = new Map(allCards.map(card => [card.id, card]));
+const answerKeys = new Map(allCards.map(card => [card.id, getAnswerKey(card)]));
 const appliedHintsContainer = document.getElementById('appliedHintsContainer');
 const appliedHintsList = document.getElementById('appliedHintsList');
 const resetBtn = document.getElementById('resetBtn');
@@ -73,43 +78,61 @@ const directDef = document.getElementById('directDef');
 const directDefNone = document.getElementById('directDefNone');
 const applyDirectHintBtn = document.getElementById('applyDirectHintBtn');
 
-initializeI18n(() => window.location.reload());
-initializeTheme();
-populateLocalizedSelect(directFrame, FRAME_ORDER, 'frames');
-populateLocalizedSelect(directAttribute, ATTRIBUTE_ORDER, 'attributes');
-populateLocalizedSelect(directRace, RACE_ORDER, 'races');
+function populateInputs() {
+  populateLocalizedSelect(directFrame, FRAME_ORDER, 'frames');
+  populateLocalizedSelect(directAttribute, ATTRIBUTE_ORDER, 'attributes');
+  populateLocalizedSelect(directRace, RACE_ORDER, 'races');
+}
+
+initializeI18n(() => {
+  refreshTheme();
+  renderDataStatus(dataGeneratedAt);
+  populateInputs();
+  updateUI();
+  cardSearch.refresh();
+  if (selectedCard) {
+    renderSelectedCard(selectedCard);
+    refreshMatchedInputs();
+  }
+  showInputMessage('');
+  document.getElementById('sessionStatus').textContent = t(sessionMessage, sessionValues);
+  calcRecBtn.textContent = t(calculating ? 'main.calculating' : 'main.calculate');
+  updateHintStrategy();
+});
+const refreshTheme = initializeTheme();
+let sessionMessage = 'dynamic.sessionSaved';
+let sessionValues = {};
 
 function initGameData() {
-  // The deployed snapshot is authoritative; old downloaded catalogs must not
-  // override the data generated by the current GitHub Actions deployment.
-  allCards = rawCards.filter(c => c.frameType !== 'spell' && c.frameType !== 'trap');
   renderDataStatus(dataGeneratedAt);
 
-  // Pre-calculate valid levels for all cards for maximum performance
   allCards.forEach(card => {
     card.validLevels = getValidLevels(card);
   });
 
   let saved = null;
-  let restoreMessage = '';
+
   try { saved = restoreSession(localStorage, allCards); } catch { /* Storage can be disabled by the browser. */ }
   if (saved) {
-    hints = applyAutomaticMatches(saved.hints, allCards);
+    hints = saved.hints;
     totalAttemptsLeft.value = saved.attempts;
     hintsLeft.value = saved.remainingHints;
     problemsLeft.value = saved.problems;
-    restoreMessage = t(saved.migrated ? 'dynamic.sessionMigrated' : 'dynamic.sessionRestored');
   }
   applyFilters();
-  if (restoreMessage) document.getElementById('sessionStatus').textContent = restoreMessage;
-  if (saved?.migrated) showInputMessage(t('dynamic.sessionMigrated'));
+  if (saved && sessionMessage === 'dynamic.sessionSaved') {
+    sessionMessage = saved.skippedGuesses ? 'dynamic.sessionSkipped'
+      : saved.migrated ? 'dynamic.sessionMigrated' : 'dynamic.sessionRestored';
+    sessionValues = { count: saved.skippedGuesses };
+    const message = t(sessionMessage, sessionValues);
+    document.getElementById('sessionStatus').textContent = message;
+    if (saved.migrated) showInputMessage(message);
+  }
 }
 
 function updateUI() {
   candidatesCount.textContent = t('common.countOfTotal', { count: candidates.length, total: allCards.length });
-  document.getElementById('databaseScopeText').textContent = allCards.length === CURRENT_EVENT_CARD_TOTAL
-    ? t('dynamic.scopeMatch', { count: allCards.length })
-    : t('dynamic.scopeMismatch', { count: allCards.length, event: CURRENT_EVENT_CARD_TOTAL, difference: Math.abs(allCards.length - CURRENT_EVENT_CARD_TOTAL) });
+  document.getElementById('databaseScopeText').textContent = t('dynamic.databaseScope', { count: allCards.length, answers: answerCount });
   renderCandidatePage();
   renderKnownStats();
   
@@ -121,13 +144,13 @@ function updateUI() {
   }
 }
 
-function makeCardInteractive(element, action) {
-  element.setAttribute('role', 'button');
-  element.tabIndex = 0;
-  element.onclick = action;
-  element.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
-  });
+function createCardButton(card) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'card-item animate-fade-in';
+  button.dataset.cardId = card.id;
+  button.addEventListener('click', () => selectCard(card));
+  return button;
 }
 
 function renderKnownStats() {
@@ -136,45 +159,31 @@ function renderKnownStats() {
       && (stat !== 'frameType' || hint.value !== 'pendulum'))
       || hints.find(hint => hint.type === 'direct' && hint.stat === stat && hint.isCorrect)
       || hints.find(hint => hint.stat === stat && hint.isCorrect);
-    if (stat === 'frameType' && known?.type === 'guess') {
-      const frames = [...new Set(candidates.map(card => card.frameType))];
-      known = frames.length === 1 ? { value: frames[0] } : null;
+    if (known?.type === 'guess' && ['frameType', 'level'].includes(stat)) {
+      const values = stat === 'level' ? getPublicLevelOptions(candidates, [])
+        : [...new Set(candidates.map(card => card.frameType))];
+      known = values.length === 1 ? { value: values[0] } : null;
     }
-    return `<div class="known-stat${known ? ' is-known' : ''}"><span>${getStatNameKR(stat)}</span><strong>${known ? escapeHTML(getTranslatedValue(stat, known.value)) : '?'}</strong></div>`;
+    return `<div class="known-stat${known ? ' is-known' : ''}"><span>${getStatName(stat)}</span><strong>${known ? escapeHTML(getTranslatedValue(stat, known.value)) : t('common.hidden')}</strong></div>`;
   }).join('');
 }
 
-function renderCardSummary(card) {
-  const levelLabel = card.frameType === 'link' ? 'Lnk' : card.frameType.startsWith('xyz') ? 'Rk' : 'Lv';
-  const level = getTargetRulesLevel(card);
-  const badge = (stat, value, className) => `<span class="stat-badge ${className}" data-stat="${stat}" title="${escapeHTML(t(`stats.${stat}`))}">${escapeHTML(value)}</span>`;
-  return `<div class="candidate-stats">
-    <div class="candidate-stats-row">${badge('frameType', translateFrame(card.frameType), `frame-${card.frameType.toLowerCase().replace('_pendulum', '')}`)}</div>
-    <div class="candidate-stats-row">${badge('attribute', translateAttribute(card.attribute) || '—', 'attr')}${badge('level', level == null ? '—' : `${levelLabel}.${level}`, 'level')}</div>
-    <div class="candidate-stats-row">${badge('race', translateRace(card.race) || '—', 'race')}</div>
-    <div class="candidate-stats-atkdef"><span data-stat="atk" title="${escapeHTML(t('stats.atk'))}">⚔️ ${escapeHTML(formatStat(card.atk))}</span> / <span data-stat="def" title="${escapeHTML(t('stats.def'))}">🛡️ ${escapeHTML(formatStat(card.def))}</span></div>
-  </div>`;
-}
-
 function renderCandidateList(list, container) {
-  container.innerHTML = '';
   list.forEach(card => {
-    const div = document.createElement('div');
-    div.className = 'card-item animate-fade-in';
+    const div = createCardButton(card);
     const imgUrl = escapeHTML(card.image_url || '');
     const displayName = localizeCardName(card);
 
     div.innerHTML = `
-      <img src="${imgUrl}" alt="${escapeHTML(displayName)}" loading="lazy" onerror="this.onerror=null;this.style.visibility='hidden'">
-      <div class="card-item-title" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</div>
+      <img src="${imgUrl}" alt="" loading="lazy">
+      <span class="card-item-title" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</span>
       ${renderCardSummary(card)}
     `;
-    makeCardInteractive(div, () => selectCard(card));
     container.appendChild(div);
   });
 }
 
-function getStatNameKR(stat) {
+function getStatName(stat) {
   return t(`stats.${stat}`);
 }
 
@@ -212,8 +221,9 @@ function showJudgmentMessage(message) {
 function persistSession() {
   try {
     const ok = saveSession(localStorage, { hints, attempts: budget(totalAttemptsLeft.value), remainingHints: budget(hintsLeft.value), problems: budget(problemsLeft.value, 1) });
-    document.getElementById('sessionStatus').textContent = t(ok ? 'dynamic.sessionSaved' : 'dynamic.sessionSaveFailed');
-  } catch { document.getElementById('sessionStatus').textContent = t('dynamic.sessionUnavailable'); }
+    sessionMessage = ok ? 'dynamic.sessionSaved' : 'dynamic.sessionSaveFailed';
+  } catch { sessionMessage = 'dynamic.sessionUnavailable'; }
+  document.getElementById('sessionStatus').textContent = t(sessionMessage);
 }
 
 function deleteHintItem(index) {
@@ -221,24 +231,26 @@ function deleteHintItem(index) {
   if (!hint) return;
   const removed = removeInputBatch(hints, hint.batchId);
   hints = removed.hints;
-  totalAttemptsLeft.value = budget(totalAttemptsLeft.value) + removed.attemptsRefund;
-  hintsLeft.value = budget(hintsLeft.value) + removed.hintsRefund;
+  totalAttemptsLeft.value = budget(budget(totalAttemptsLeft.value) + removed.attemptsRefund);
+  hintsLeft.value = budget(budget(hintsLeft.value) + removed.hintsRefund);
   applyFilters();
 }
 
 function undoLastInput() { if (hints.length) deleteHintItem(hints.length - 1); }
 
-function renderCandidatePage() {
-  const query = document.getElementById('candidateSearch').value.trim().toLowerCase();
-  const list = candidates.filter(card => !query || card.name.toLowerCase().includes(query) || card.nameEn?.toLowerCase().includes(query));
-  visibleCandidatesCount.textContent = t('main.visibleCount', { count: Math.min(list.length, candidateLimit) });
-  renderCandidateList(list.slice(0, candidateLimit), candidateList);
-  document.getElementById('showMoreCandidates').hidden = list.length <= candidateLimit;
+function renderCandidatePage(append = false) {
+  const list = searchCards(candidates, candidateSearch.value);
+  const shown = Math.min(list.length, candidateLimit);
+  visibleCandidatesCount.textContent = t('main.visibleCount', { count: shown, total: list.length });
+  if (!append) candidateList.replaceChildren();
+  const start = candidateList.childElementCount;
+  renderCandidateList(list.slice(start, shown), candidateList);
+  showMoreCandidates.hidden = shown >= list.length;
+  showMoreCandidates.textContent = t('main.showMore', { count: Math.min(CANDIDATE_PAGE_SIZE, list.length - shown) });
+  if (append) candidateList.children[start]?.focus();
   const notice = document.getElementById('candidateNotice');
-  notice.hidden = candidates.length > 0 && (!query || list.length > 0);
-  notice.textContent = candidates.length === 0
-    ? t('dynamic.noCandidates')
-    : t('dynamic.nameNotFound');
+  notice.hidden = list.length > 0;
+  notice.textContent = list.length ? '' : t(candidates.length ? 'dynamic.nameNotFound' : 'dynamic.noCandidates');
 }
 
 function renderHints() {
@@ -253,15 +265,18 @@ function renderHints() {
     const { hint, index } = entries[0];
     const li = document.createElement('li');
     li.className = 'history-batch';
-    const guessedCard = allCards.find(card => card.id === hint.cardId);
+    const guessedCard = cardsById.get(hint.cardId);
     const title = hint.type === 'guess' ? (guessedCard ? localizeCardName(guessedCard) : hint.cardName)
-      : t(hint.hintKind === 'bonus' ? 'dynamic.bonusHint' : 'dynamic.confirmedHint');
+      : t(hint.hintKind === 'bonus' ? 'dynamic.bonusHint'
+        : hint.hintKind === 'refinement' && entries.length === 1 ? 'dynamic.frameRefined' : 'dynamic.confirmedHint');
     const cost = entries.reduce((sum, entry) => sum + (entry.hint.hintCost || 0), 0);
     li.innerHTML = `<div class="history-batch-heading"><strong>${escapeHTML(title)}</strong>${hint.type === 'direct' ? `<span class="history-cost">${t('dynamic.hintCost', { count: cost })}</span>` : ''}</div>
       <div class="history-stats">${entries.map(({ hint: entry }) => {
-        const revealed = entry.stat === 'frameType' && entry.isCorrect
-          ? hints.find(item => item.type === 'direct' && item.stat === 'frameType' && item.batchId === entry.batchId) : null;
-        return `<span class="history-stat ${entry.isCorrect ? 'res-correct' : 'res-wrong'}"><span>${getStatNameKR(entry.stat)}</span><strong>${escapeHTML(getTranslatedValue(entry.stat, revealed?.value ?? entry.value))}</strong>${entry.type === 'guess' ? `<b>${entry.isCorrect ? 'O' : 'X'}</b>` : ''}</span>`;
+        const isPublicValue = entry.type === 'guess' && entry.isCorrect && ['frameType', 'level'].includes(entry.stat);
+        const publicValue = isPublicValue && hints.find(item => item.type === 'direct' && item.isCorrect
+          && item.stat === entry.stat && (entry.stat !== 'frameType' || item.value !== 'pendulum'));
+        const value = isPublicValue ? publicValue?.value : entry.value;
+        return `<span class="history-stat ${entry.isCorrect ? 'res-correct' : 'res-wrong'}"><span>${getStatName(entry.stat)}</span><strong>${escapeHTML(getTranslatedValue(entry.stat, value))}</strong>${entry.type === 'guess' ? `<b>${entry.isCorrect ? 'O' : 'X'}</b>` : ''}</span>`;
       }).join('')}</div>`;
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'btn-delete-hint';
@@ -275,7 +290,7 @@ function renderHints() {
 // ------------------------------------------------------------------
 // DIRECT HINT LOGIC
 // ------------------------------------------------------------------
-function applyDirectHints() {
+function applyDirectHints(bonus = false) {
   if (!allCards.length) return;
   const fields = [['frameType', directFrame], ['attribute', directAttribute], ['level', directLevel], ['race', directRace], ['atk', directAtk], ['def', directDef]];
   const batchId = createBatchId('direct');
@@ -284,16 +299,17 @@ function applyDirectHints() {
     for (const [stat, input] of fields) {
       const value = stat === 'def' && directDefNone.checked ? null : parseStatInput(input.value, stat);
       if (value === undefined) continue;
-      const existing = hints.find(hint => hint.type === 'direct' && hint.stat === stat);
+      const existing = hints.find(hint => hint.type === 'direct' && hint.stat === stat
+        && !(stat === 'frameType' && hint.value === 'pendulum' && value !== 'pendulum'));
       if (existing) {
-        if (existing.value !== value) throw new Error(t('dynamic.statConflict', { stat: getStatNameKR(stat) }));
+        if (existing.value !== value) throw new Error(t('dynamic.statConflict', { stat: getStatName(stat) }));
         continue;
       }
-      const revealedFrame = stat === 'frameType' ? hints.find(hint => hint.type === 'guess' && hint.stat === stat
+      const revealedJudgment = ['frameType', 'level'].includes(stat) ? hints.find(hint => hint.type === 'guess' && hint.stat === stat
         && hint.isCorrect) : null;
-      if (revealedFrame) {
+      if (revealedJudgment && value !== 'pendulum') {
         additions.push({ type: 'direct', stat, value, isCorrect: true, isExact: true,
-          batchId: revealedFrame.batchId, source: 'judgment', supplemental: true, hintCost: 0 });
+          batchId: revealedJudgment.batchId, source: 'judgment', supplemental: true, hintCost: 0 });
         continue;
       }
       if (hints.some(hint => hint.type === 'guess' && hint.stat === stat && hint.isCorrect
@@ -304,7 +320,11 @@ function applyDirectHints() {
       showInputMessage(t('dynamic.alreadyApplied'));
       return;
     }
-    const recorded = recordDirectHints(hints, additions, hintsLeft.value);
+    if (!filterCandidatesByHints(candidates, additions).length) {
+      showInputMessage(t('dynamic.directConflict'));
+      return;
+    }
+    const recorded = recordDirectHints(hints, additions, hintsLeft.value, { bonus });
     hints.push(...recorded.hints);
     hintsLeft.value = recorded.remaining;
     fields.forEach(([, input]) => { input.value = ''; });
@@ -312,7 +332,8 @@ function applyDirectHints() {
     applyFilters();
   } catch (error) { showInputMessage(error.message); }
 }
-applyDirectHintBtn.addEventListener('click', applyDirectHints);
+applyDirectHintBtn.addEventListener('click', () => applyDirectHints());
+document.getElementById('applyBonusHintBtn').addEventListener('click', () => applyDirectHints(true));
 
 if (directDefNone) {
   directDefNone.addEventListener('change', (e) => {
@@ -328,84 +349,8 @@ if (directDefNone) {
 // ------------------------------------------------------------------
 // SEARCH & SELECT (GUESS INPUT)
 // ------------------------------------------------------------------
-let activeSearchIndex = -1;
-function closeSearch() {
-  searchDropdown.classList.add('hidden');
-  searchInput.setAttribute('aria-expanded', 'false');
-  searchInput.removeAttribute('aria-activedescendant');
-  activeSearchIndex = -1;
-}
-searchInput.addEventListener('input', (e) => {
-  activeSearchIndex = -1;
-  searchInput.removeAttribute('aria-activedescendant');
-  const q = e.target.value.toLowerCase().trim();
-  if (q.length < 2) {
-    closeSearch();
-    return;
-  }
-  
-  // Search in both Korean (name) and English (nameEn)
-  const results = allCards.filter(c => 
-    (c.name && c.name.toLowerCase().includes(q)) || 
-    (c.nameEn && c.nameEn.toLowerCase().includes(q))
-  ).slice(0, 20);
-  
-  if (results.length > 0) {
-    searchDropdown.innerHTML = '';
-    results.forEach(card => {
-      const div = document.createElement('div');
-      div.className = 'dropdown-item';
-      div.id = `search-card-${card.id}`;
-      div.setAttribute('role', 'option');
-      div.setAttribute('aria-selected', 'false');
-      
-      const imgUrl = escapeHTML(card.image_url || '');
-      const statsHTML = renderCardStatsHTML(card);
-      const displayName = localizeCardName(card);
-      const alternateName = alternateCardName(card);
-      
-      div.innerHTML = `
-        <img src="${imgUrl}" alt="${escapeHTML(displayName)}" onerror="this.onerror=null;this.style.visibility='hidden'">
-        <div class="search-dropdown-info">
-          <div class="search-dropdown-title">${escapeHTML(displayName)}</div>
-          <div class="search-dropdown-subtitle">${escapeHTML(alternateName)}</div>
-          ${statsHTML}
-        </div>
-      `;
-      div.onclick = () => {
-        selectCard(card);
-        closeSearch();
-        searchInput.value = '';
-      };
-      searchDropdown.appendChild(div);
-    });
-    searchDropdown.classList.remove('hidden');
-    searchInput.setAttribute('aria-expanded', 'true');
-  } else {
-    closeSearch();
-  }
-});
-searchInput.addEventListener('keydown', event => {
-  if (event.key === 'Escape') { closeSearch(); return; }
-  if (searchDropdown.classList.contains('hidden')) return;
-  const options = [...searchDropdown.querySelectorAll('[role="option"]')];
-  if (event.key === 'Enter' && activeSearchIndex >= 0) {
-    event.preventDefault(); options[activeSearchIndex]?.click(); return;
-  }
-  if (!['ArrowDown', 'ArrowUp'].includes(event.key) || !options.length) return;
-  event.preventDefault();
-  activeSearchIndex = event.key === 'ArrowDown' ? (activeSearchIndex + 1) % options.length
-    : (activeSearchIndex < 0 ? options.length - 1 : (activeSearchIndex - 1 + options.length) % options.length);
-  options.forEach((option, index) => option.setAttribute('aria-selected', String(index === activeSearchIndex)));
-  searchInput.setAttribute('aria-activedescendant', options[activeSearchIndex].id);
-  options[activeSearchIndex].scrollIntoView({ block: 'nearest' });
-});
-
-document.addEventListener('click', (e) => {
-  if (!searchDropdown.contains(e.target) && e.target !== searchInput) {
-    closeSearch();
-  }
-});
+const cardSearch = bindCardSearch({ input: searchInput, list: searchDropdown, cards: allCards,
+  onSelect: selectCard, prefix: 'search', limit: 20 });
 
 function selectCard(card) {
   showInputMessage('');
@@ -413,11 +358,30 @@ function selectCard(card) {
   selectedCard = card;
   framePendulum = false;
   frameKindChoice = null;
-  frameResult = null;
+  levelChoice = null;
   selectedCardContainer.classList.remove('hidden');
+  renderSelectedCard(card);
+  statusToggles().forEach(btn => {
+    btn.classList.remove('active');
+    btn.dataset.selected = "false";
+    btn.setAttribute('aria-pressed', 'false');
+  });
+  refreshMatchedInputs();
+
+  // Scroll to input section when selecting a card
+  const target = document.getElementById('guessResultSection');
+  if (target) {
+    setTimeout(() => {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
+  }
+}
+
+function renderSelectedCard(card) {
   selectedCardImg.src = card.image_url || '';
+  selectedCardImg.alt = localizeCardName(card);
   infoName.textContent = localizeCardName(card);
-  
+
   const levelLabel = card.frameType === 'link' ? 'Lnk' : (card.frameType.startsWith('xyz') ? 'Rk' : 'Lv');
   const lvText = getTargetRulesLevel(card) != null ? `${levelLabel}.${getTargetRulesLevel(card)}` : '';
   const atkText = formatStat(card.atk);
@@ -441,20 +405,6 @@ function selectCard(card) {
     </div>
   `;
   
-  statusToggles().forEach(btn => {
-    btn.classList.remove('active');
-    btn.dataset.selected = "false";
-    btn.setAttribute('aria-pressed', 'false');
-  });
-  refreshMatchedInputs();
-
-  // Scroll to input section when selecting a card
-  const target = document.getElementById('guessResultSection');
-  if (target) {
-    setTimeout(() => {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 100);
-  }
 }
 
 document.querySelector('.status-toggles').addEventListener('click', event => {
@@ -485,22 +435,31 @@ document.getElementById('frameKind').addEventListener('change', event => {
   refreshMatchedInputs();
 });
 
-function refreshFrameResults() {
-  if (!selectedCard) return { ready: false };
-  const other = [...document.querySelectorAll('.status-row')].flatMap(row => {
+const publicLevel = document.getElementById('publicLevel');
+publicLevel.addEventListener('change', () => {
+  levelChoice = publicLevel.value === '' ? null : Number(publicLevel.value);
+  refreshMatchedInputs();
+});
+
+function readJudgments() {
+  return [...document.querySelectorAll('.status-row')].flatMap(row => {
     const active = row.querySelector('.btn-toggle.active');
     const stat = row.dataset.stat;
-    if (stat === 'frameType' || !active) return [];
+    if (!active) return [];
     return [{ type: 'guess', stat, isCorrect: active.dataset.val === 'correct',
-      value: stat === 'level' ? getValidLevels(selectedCard) : selectedCard[stat] }];
+      value: stat === 'level' ? selectedCard.validLevels : selectedCard[stat] }];
   });
-  const judgment = document.querySelector('.status-row[data-stat="frameType"] .btn-toggle.active')?.dataset.val ?? null;
+}
+
+function refreshFrameResults(judgments) {
+  const other = judgments.filter(row => row.stat !== 'frameType');
+  const frame = judgments.find(row => row.stat === 'frameType');
+  const judgment = frame ? (frame.isCorrect ? 'correct' : 'wrong') : null;
   const knownFrame = hints.find(hint => hint.type === 'direct' && hint.stat === 'frameType'
     && hint.isCorrect && hint.value !== 'pendulum')?.value;
   const result = getFrameInput(candidates, selectedCard, {
     judgment, pendulum: framePendulum, frame: frameKindChoice, knownFrame, otherJudgments: other
   });
-  frameResult = result.result;
   document.getElementById('frameDetails').classList.toggle('hidden', !result.showPendulum);
   document.querySelectorAll('#framePendulumChoices .btn-toggle').forEach(button => {
     const active = (button.dataset.pendulum === 'true') === framePendulum;
@@ -517,66 +476,49 @@ function refreshFrameResults() {
   note.classList.toggle('hidden', !result.showPendulum || result.conflict);
   note.textContent = t(result.automaticKind ? 'dynamic.frameKindAutomatic'
       : result.showKinds ? 'main.selectFrame' : 'main.frameResultHelp');
-  showJudgmentMessage(result.conflict ? t('dynamic.frameConflict') : '');
   return result;
 }
 
 function refreshMatchedInputs() {
-  const frame = refreshFrameResults();
-  const selected = [...document.querySelectorAll('.status-row')].flatMap(row => {
-    const active = row.querySelector('.btn-toggle.active');
-    if (!active || !selectedCard || (row.dataset.stat === 'frameType' && !frame.ready)) return [];
-    const stat = row.dataset.stat;
-    return [{ type: 'guess', stat, isCorrect: active.dataset.val === 'correct', value: stat === 'level' ? getValidLevels(selectedCard) : selectedCard[stat] }];
-  });
-  judgmentProgress.textContent = `${selected.length} / 6`;
-  applyGuessBtn.disabled = selected.length !== 6;
+  if (!selectedCard) return;
+  const judgments = readJudgments();
+  const frame = refreshFrameResults(judgments);
+  const revealed = frame.ready && frame.result !== 'wrong' ? { frameType: frame.result } : {};
+  const levelMatched = judgments.some(row => row.stat === 'level' && row.isCorrect);
+  const needsLevel = judgments.length === 6 && frame.ready && levelMatched;
+  const levelConstraints = revealed.frameType
+    ? [...judgments, { type: 'direct', stat: 'frameType', isCorrect: true, value: revealed.frameType }]
+    : judgments;
+  const levels = needsLevel ? getPublicLevelOptions(candidates, levelConstraints) : [];
+  const askLevel = levels.length > 1;
+  document.getElementById('publicLevelRow').classList.toggle('hidden', !askLevel);
+  if (!askLevel || !levels.includes(levelChoice)) levelChoice = null;
+  if (askLevel) {
+    publicLevel.replaceChildren(new Option(t('main.selectPublicLevel'), ''), ...levels.map(value => new Option(value, value)));
+    publicLevel.value = levelChoice ?? '';
+  }
+  const level = levels.length === 1 ? levels[0] : askLevel ? levelChoice : null;
+  if (level !== null) revealed.level = level;
+  const ready = judgments.length === 6 && frame.ready && (!levelMatched || level !== null);
+  judgmentProgress.textContent = `${judgments.length} / 6`;
+  applyGuessBtn.disabled = !ready;
+  showJudgmentMessage(frame.conflict ? t('dynamic.frameConflict') : '');
+  return { ready, judgments, revealed };
 }
 
 applyGuessBtn.addEventListener('click', () => {
   if (!selectedCard) return;
-  if (hints.some(hint => hint.type === 'guess' && hint.cardId === selectedCard.id)) { showJudgmentMessage(t('dynamic.duplicateGuess')); return; }
-  
-  const newHints = [];
-  const rows = document.querySelectorAll('.status-row');
+  if (hints.some(hint => hint.type === 'guess' && hint.cardId === selectedCard.id)) {
+    showJudgmentMessage(t('dynamic.duplicateGuess'));
+    return;
+  }
+  const input = refreshMatchedInputs();
+  if (!input.ready) return;
   const batchId = createBatchId('guess');
-  
-  rows.forEach(row => {
-    const stat = row.dataset.stat;
-    const activeBtn = row.querySelector('.btn-toggle.active');
-    
-    if (activeBtn) {
-      const isCorrect = activeBtn.dataset.val === 'correct';
-      let value = selectedCard[stat];
-      if (stat === 'level') value = selectedCard.validLevels || getValidLevels(selectedCard);
-      
-      newHints.push({
-        type: 'guess',
-        stat,
-        isCorrect,
-        value,
-        cardName: selectedCard.name,
-        cardId: selectedCard.id,
-        batchId: batchId
-      });
-    }
-  });
-  
-  if (newHints.length !== 6) {
-    showJudgmentMessage(t('dynamic.needSix'));
-    return;
-  }
-  const frame = refreshFrameResults();
-  if (!frame.ready) {
-    showJudgmentMessage(t(frame.conflict ? 'dynamic.frameConflict' : 'main.selectFrame'));
-    return;
-  }
-  let completedHints;
-  try {
-    completedHints = applyAutomaticMatches(newHints, [selectedCard], {
-      revealedFrames: frameResult !== 'wrong' ? { [batchId]: frameResult } : {}
-    });
-  } catch (error) { showJudgmentMessage(error.message); return; }
+  const newHints = input.judgments.map(judgment => ({
+    ...judgment, cardName: selectedCard.name, cardId: selectedCard.id, batchId
+  }));
+  const completedHints = addJudgmentReveals(newHints, input.revealed);
   const provisionalCandidates = filterCandidatesByHints(candidates, completedHints);
   if (!provisionalCandidates.length) {
     showJudgmentMessage(t('dynamic.impossibleFeedback'));
@@ -587,10 +529,9 @@ applyGuessBtn.addEventListener('click', () => {
   totalAttemptsLeft.value = attempt.remaining;
   
   hints = [...hints, ...completedHints];
-  applyFilters();
-  
   selectedCardContainer.classList.add('hidden');
   selectedCard = null;
+  applyFilters();
 
   // Scroll to recommendations section after submitting judgment
   const target = document.getElementById('recommendationsSection');
@@ -607,24 +548,19 @@ applyGuessBtn.addEventListener('click', () => {
 function applyFilters() {
   showInputMessage('');
   candidates = filterCandidatesByHints(allCards, hints);
+  answerCount = new Set(candidates.map(card => answerKeys.get(card.id))).size;
   candidateLimit = CANDIDATE_PAGE_SIZE;
   cancelCalculation();
   calculatedResults = null;
-  const twoTurnButton = recCriteriaGroup.querySelector('[data-criteria="twoShot"]');
-  twoTurnButton.disabled = true;
-  twoTurnButton.title = t('dynamic.criteriaPending');
-  const horizonButton = recCriteriaGroup.querySelector('[data-criteria="horizon"]');
-  horizonButton.disabled = true;
-  horizonButton.textContent = t('criteria.horizon');
-  horizonButton.title = t('dynamic.criteriaPending');
+  ranked = null;
+  manualCriteria = false;
   updateUI();
   recContainer.classList.add('hidden');
   snipeList.innerHTML = '';
   scoutList.innerHTML = '';
-  strategyMsg.innerHTML = initialStrategyHTML();
   strategyMsg.classList.remove('guaranteed-result');
   persistSession();
-  updateHintStrategy(false);
+  updateHintStrategy(true);
   if (selectedCard) refreshMatchedInputs();
 }
 
@@ -650,11 +586,12 @@ function resetChallenge(preserveResources = false) {
   }
   
   // Reset search & selectedCard (Mode 2)
-  if (searchInput) searchInput.value = "";
+  searchInput.value = '';
+  cardSearch.close();
   selectedCard = null;
   framePendulum = false;
   frameKindChoice = null;
-  frameResult = null;
+  levelChoice = null;
   if (selectedCardContainer) selectedCardContainer.classList.add('hidden');
   
   // Reset toggles (Mode 2)
@@ -668,6 +605,7 @@ function resetChallenge(preserveResources = false) {
   document.getElementById('frameDetails').classList.add('hidden');
   document.getElementById('frameKindRow').classList.add('hidden');
   document.getElementById('frameKind').innerHTML = '';
+  document.getElementById('publicLevelRow').classList.add('hidden');
   document.getElementById('frameResultNote').classList.add('hidden');
   document.getElementById('frameResultNote').textContent = '';
   showJudgmentMessage('');
@@ -687,59 +625,22 @@ if (undoHintBtn) {
   undoHintBtn.addEventListener('click', undoLastInput);
 }
 
-// ------------------------------------------------------------------
-// RECOMMENDATION SOLVER
-// ------------------------------------------------------------------
-// ------------------------------------------------------------------
-// CRITERIA SELECTION LOGIC
-// ------------------------------------------------------------------
-const criteriaDescriptions = {
-  entropy: `<strong>${t('criteria.entropy')}:</strong> ${t('criteriaDesc.entropy')}`,
-  minimax: `<strong>${t('criteria.minimax')}:</strong> ${t('criteriaDesc.minimax')}`,
-  oneShot: `<strong>${t('criteria.oneShot')}:</strong> ${t('criteriaDesc.oneShot')}`,
-  twoShot: `<strong>${t('criteria.twoShot')}:</strong> ${t('criteriaDesc.twoShot')}`,
-  horizon: `<strong>${t('criteria.horizon')}:</strong> ${t('criteriaDesc.horizon')}`,
-  expected: `<strong>${t('criteria.expected')}:</strong> ${t('criteriaDesc.expected')}`
-};
-criteriaDesc.innerHTML = criteriaDescriptions[activeCriteria];
-
-function updateCriteriaUI(criteria) {
-  activeCriteria = criteria;
-  
-  // Update button active state
-  recCriteriaGroup.querySelectorAll('.btn-toggle').forEach(btn => {
-    if (btn.dataset.criteria === criteria) {
-      btn.classList.add('active');
-    } else {
-      btn.classList.remove('active');
-    }
-    btn.setAttribute('aria-pressed', String(btn.dataset.criteria === criteria));
-  });
-  
-  // Update description
-  if (criteriaDesc) {
-    criteriaDesc.innerHTML = criteriaDescriptions[criteria];
-    
-    // Change border color to match the style
-    const colors = {
-      entropy: 'var(--accent-blue)',
-      minimax: '#ef4444',
-      oneShot: '#22c55e',
-      expected: '#3b82f6'
-    };
-    criteriaDesc.style.borderLeftColor = colors[criteria] || 'var(--accent-blue)';
+function updateCriteriaUI(attempts) {
+  const two = recCriteriaGroup.querySelector('[data-criteria="twoShot"]');
+  two.disabled = attempts < 2 || !calculatedResults?.twoTurnExact;
+  two.title = attempts < 2 ? t('dynamic.needTwoAttempts') : two.disabled ? t('dynamic.criteriaPending') : '';
+  const horizon = recCriteriaGroup.querySelector('[data-criteria="horizon"]');
+  horizon.disabled = !(calculatedResults?.horizonDepth >= 3);
+  horizon.textContent = horizon.disabled ? t('criteria.horizon')
+    : t('dynamic.horizonWin', { count: calculatedResults.horizonDepth });
+  horizon.title = !calculatedResults ? t('dynamic.criteriaPending') : horizon.disabled ? t('dynamic.horizonLimit') : '';
+  for (const button of recCriteriaGroup.querySelectorAll('[data-criteria]')) {
+    const active = button.dataset.criteria === activeCriteria;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
   }
-  
-  // Render recommendations with the new sorting
-  if (calculatedResults) {
-    renderRecommendations();
-  }
-  
-  // Update strategy message to keep guidance in sync
-  updateHintStrategy(false);
+  criteriaDesc.innerHTML = `<strong>${t('criteria.' + activeCriteria)}</strong> · ${t('criteriaDesc.' + activeCriteria)}`;
 }
-
-function sortRecommendations(list, criteria) { return sortScores(list, criteria); }
 
 function getRecommendationLimit(container) {
   // Both lists use the same responsive grid. Keep its reserved columns even
@@ -754,8 +655,7 @@ function renderRecommendationList(list, container) {
   const visibleCount = Math.min(getRecommendationLimit(container), list.length);
   list.slice(0, visibleCount).forEach(item => {
     const card = item.card;
-    const div = document.createElement('div');
-    div.className = 'card-item animate-fade-in';
+    const div = createCardButton(card);
     const imgUrl = escapeHTML(card.image_url || '');
     const displayName = localizeCardName(card);
 
@@ -773,34 +673,70 @@ function renderRecommendationList(list, container) {
     const secondaryText = activeCriteria === 'oneShot'
       ? expectedText
       : item.oneShotProb > 0 ? oneShotText : '';
-    const equivalentHTML = item.equivalentChoices > 1
-      ? `<div class="card-item-stats recommendation-equivalent">${t('dynamic.equivalent', { count: item.equivalentChoices })}</div>` : '';
+    const count = item.winningCount || item.equivalentChoices;
+    const equivalentHTML = count > 1
+      ? `<span class="card-item-stats recommendation-equivalent">${t(item.winningCount
+        ? 'dynamic.equivalentAnswers' : 'dynamic.equivalent', { count })}</span>` : '';
     const secondaryHTML = secondaryText && secondaryText !== primaryText
-      ? `<div class="recommendation-secondary">${secondaryText}</div>` : '';
+      ? `<span class="recommendation-secondary">${secondaryText}</span>` : '';
     
     div.innerHTML = `
-      <img src="${imgUrl}" alt="${escapeHTML(displayName)}" loading="lazy" onerror="this.onerror=null;this.style.visibility='hidden'">
-      <div class="card-item-title" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</div>
+      <img src="${imgUrl}" alt="" loading="lazy">
+      <span class="card-item-title" title="${escapeHTML(displayName)}">${escapeHTML(displayName)}</span>
       ${renderCardSummary(card)}
-      <div class="recommendation-primary">${primaryText}</div>
+      <span class="recommendation-primary">${primaryText}</span>
       ${activeCriteria === 'oneShot' ? equivalentHTML + secondaryHTML : secondaryHTML + equivalentHTML}
     `;
-    makeCardInteractive(div, () => selectCard(card));
     container.appendChild(div);
   });
 }
 
 function renderRecommendations() {
-  if (!calculatedResults) return;
-
-  const sortedSnipes = distinctScores(calculatedResults.snipes, activeCriteria);
-  const sortedScouts = distinctScores(calculatedResults.scouts, activeCriteria);
-  const guaranteed = calculatedResults.snipes.some(score => score.oneShotProb >= 1 - 1e-10);
-  document.getElementById('scoutSection').hidden = guaranteed || budget(totalAttemptsLeft.value) <= 1 || !sortedScouts.length;
-  
-  renderRecommendationList(sortedSnipes, snipeList);
-  renderRecommendationList(sortedScouts, scoutList);
+  recContainer.classList.toggle('hidden', !ranked);
+  if (!ranked) return;
+  document.getElementById('scoutSection').hidden = !ranked.scouts.length;
+  renderRecommendationList(ranked.snipes, snipeList);
+  renderRecommendationList(ranked.scouts, scoutList);
 }
+
+function renderMoveDetails() {
+  const best = ranked?.best;
+  moveDetails.hidden = !best || candidates.length < 2 || ranked.guaranteed;
+  nextMove.hidden = moveDetails.hidden || ranked.final;
+  if (moveDetails.hidden) {
+    document.getElementById('followUps').replaceChildren();
+    return;
+  }
+  document.getElementById('moveSummary').textContent = t('main.moveSummary', {
+    total: candidates.length, wins: best.winningCount, outcomes: best.outcomeCount,
+    mean: best.expectedRemaining.toFixed(1), worst: best.minimax
+  }) + ' ' + t('main.moveSummaryNote');
+  const rows = matchChances(best.card, candidates, calculatedResults.hint?.outcomes || []);
+  document.getElementById('moveTable').hidden = !rows.length;
+  document.getElementById('matchChances').innerHTML = rows.map(({ stat, chance, expectedRemaining }) => `
+    <tr><th scope="row">${t('stats.' + stat)}</th>
+      <td><meter min="0" max="1" value="${chance}" aria-hidden="true"></meter>${(chance * 100).toFixed(1)}%</td>
+      <td>${t('common.cardCount', { count: expectedRemaining.toFixed(1) })}</td></tr>`).join('');
+  renderFollowUps();
+}
+
+function renderFollowUps() {
+  if (!nextMove.open || nextMove.hidden || !moveDetails.open) return;
+  const submitted = new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId));
+  const branches = previewFollowUps(ranked.best.card, candidates, allCards.filter(card => !submitted.has(card.id)));
+  const list = document.getElementById('followUps');
+  list.innerHTML = branches.map(({ matches, revealed, card, count, wins }) => {
+    const hits = ['frameType', 'attribute', 'level', 'race', 'atk', 'def'].filter(stat => matches[stat])
+      .map(stat => ['frameType', 'level'].includes(stat)
+        ? `${getStatName(stat)} ${getTranslatedValue(stat, revealed[stat])}` : getStatName(stat));
+    const pick = card ? localizeCardName(card) : t('main.nextUnavailable');
+    return `<tr><th scope="row">${escapeHTML(hits.join(' · ') || t('main.allWrong'))}</th>
+      <td>${count}</td><td>${escapeHTML(pick)} <strong>${(100 * wins / count).toFixed(2)}%</strong></td></tr>`;
+  }).join('');
+  list.closest('.follow-ups').scrollTop = 0;
+}
+nextMove.addEventListener('toggle', renderFollowUps);
+moveDetails.addEventListener('toggle', renderFollowUps);
 
 let recommendationResizeFrame = 0;
 const recommendationWidths = new WeakMap();
@@ -833,7 +769,8 @@ recCriteriaGroup.addEventListener('click', (e) => {
   if (btn) {
     if (btn.disabled) return;
     manualCriteria = true;
-    updateCriteriaUI(btn.dataset.criteria);
+    activeCriteria = btn.dataset.criteria;
+    updateHintStrategy();
   }
 });
 
@@ -842,64 +779,78 @@ recCriteriaGroup.addEventListener('click', (e) => {
 // ------------------------------------------------------------------
 function cancelCalculation() {
   calculationId++;
-  solverWorker?.terminate(); solverWorker = null;
+  if (calculating) {
+    solverWorker?.terminate();
+    solverWorker = null;
+  }
+  calculating = false;
   calcRecBtn.disabled = false;
   calcRecBtn.textContent = t('main.calculate');
 }
 
 function hydrateSolverResult(result) {
-  const cardsById = new Map(allCards.map(card => [card.id, card]));
   const hydrate = item => ({ ...item, card: cardsById.get(item.cardId) });
   return { ...result, snipes: result.snipes.map(hydrate), scouts: result.scouts.map(hydrate) };
 }
 
+function requestSolver() {
+  if (solverWorker) return solverWorker;
+  const worker = new Worker(new URL('./solver.worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = ({ data }) => {
+    if (worker !== solverWorker || data.id !== calculationId) return;
+    if (data.error) {
+      cancelCalculation();
+      strategyMsg.textContent = t('dynamic.calcFailed', { error: data.error });
+      return;
+    }
+    calculating = false;
+    calcRecBtn.disabled = false;
+    calcRecBtn.textContent = t('main.calculate');
+    calculatedResults = hydrateSolverResult(data.result);
+    updateHintStrategy(true);
+  };
+  worker.onerror = () => {
+    if (worker !== solverWorker) return;
+    worker.terminate();
+    solverWorker = null;
+    cancelCalculation();
+    strategyMsg.textContent = t('dynamic.calcUnavailable');
+  };
+  solverWorker = worker;
+  return worker;
+}
+
 function calculateRecommendations() {
-  if (!candidates.length || hasSolvedGuess(hints, allCards)) return;
-  manualCriteria = false;
-  updateHintStrategy(true);
+  if (!candidates.length || hasSolvedGuess(hints, allCards, candidates)) return;
+  const attempts = budget(totalAttemptsLeft.value);
+  const problems = budget(problemsLeft.value, 1);
   cancelCalculation();
-  const id = calculationId;
-  calculationBudget = Math.min(4, Math.max(1, allocateAttempts(budget(totalAttemptsLeft.value), budget(problemsLeft.value, 1))));
+  manualCriteria = false;
+  calculatedResults = null;
+  calculating = true;
   calcRecBtn.disabled = true;
   calcRecBtn.textContent = t('main.calculating');
+  updateHintStrategy(true);
   try {
-    solverWorker = new Worker(new URL('./solver.worker.js', import.meta.url), { type: 'module' });
-    solverWorker.onmessage = ({ data }) => {
-      if (data.id !== calculationId) return;
-      calcRecBtn.disabled = false; calcRecBtn.textContent = t('main.calculate');
-      if (data.error) {
-        const message = data.error === 'SOLVER_NOT_READY' ? t('dynamic.solverNotReady') : data.error;
-        strategyMsg.textContent = t('dynamic.calcFailed', { error: message });
-        return;
+    const initialize = !solverWorker;
+    const worker = requestSolver();
+    // A completed worker keeps its precomputed catalog. Cancel only a pending
+    // search, and never clone artwork, labels or DOM-only data into the worker.
+    worker.postMessage({ id: calculationId,
+      cards: initialize ? allCards.map(({ id, frameType, level, attribute, race, atk, def }) =>
+        ({ id, frameType, level, attribute, race, atk, def })) : undefined,
+      request: {
+        candidateIds: candidates.map(card => card.id),
+        guessedIds: [...new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId))],
+        revealedStats: [...new Set(hints.filter(hint => hint.isCorrect).map(hint => hint.stat))],
+        attempts: Math.min(4, Math.max(1, allocateAttempts(attempts, problems))),
+        resourceAttempts: attempts, remainingHints: budget(hintsLeft.value), problemsLeft: problems
       }
-      calculatedResults = hydrateSolverResult(data.result);
-      recContainer.classList.remove('hidden');
-      const twoTurnButton = recCriteriaGroup.querySelector('[data-criteria="twoShot"]');
-      twoTurnButton.disabled = !calculatedResults.twoTurnExact;
-      twoTurnButton.title = calculatedResults.twoTurnExact ? '' : t('dynamic.criteriaLimit', { count: TWO_TURN_LIMIT });
-      const horizonButton = recCriteriaGroup.querySelector('[data-criteria="horizon"]');
-      horizonButton.disabled = calculatedResults.horizonDepth < 3;
-      horizonButton.textContent = calculatedResults.horizonDepth >= 3
-        ? t('dynamic.horizonWin', { count: calculatedResults.horizonDepth }) : t('criteria.horizon');
-      horizonButton.title = calculatedResults.horizonDepth < 3 ? t('dynamic.horizonLimit') : '';
-      updateHintStrategy(true);
-      renderRecommendations();
-    };
-    solverWorker.onerror = () => {
-      cancelCalculation();
-      strategyMsg.textContent = t('dynamic.calcUnavailable');
-    };
-    solverWorker.postMessage({ type: 'init', cards: allCards });
-    solverWorker.postMessage({ type: 'solve', id, request: {
-      candidateIds: candidates.map(card => card.id),
-      guessedIds: [...new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId))],
-      revealedStats: [...new Set(hints.filter(hint => hint.isCorrect).map(hint => hint.stat))],
-      attempts: calculationBudget,
-      resourceAttempts: budget(totalAttemptsLeft.value),
-      remainingHints: budget(hintsLeft.value),
-      problemsLeft: budget(problemsLeft.value, 1)
-    } });
-  } catch (error) { cancelCalculation(); strategyMsg.textContent = t('dynamic.calcFailed', { error: error.message }); }
+    });
+  } catch (error) {
+    cancelCalculation();
+    strategyMsg.textContent = t('dynamic.calcFailed', { error: error.message });
+  }
 }
 calcRecBtn.addEventListener('click', calculateRecommendations);
 
@@ -907,47 +858,51 @@ function updateHintStrategy(autoSelect = false) {
   const attempts = budget(totalAttemptsLeft.value);
   const remainingHints = budget(hintsLeft.value);
   const problems = budget(problemsLeft.value, 1);
-  const currentBudget = allocateAttempts(attempts, problems);
-  const guaranteed = calculatedResults?.snipes.some(score => score.oneShotProb >= 1 - 1e-10);
-  const recommended = guaranteed ? 'oneShot' : chooseCriteria({ attempts: currentBudget, twoTurnExact: calculatedResults?.twoTurnExact,
-    horizonDepth: calculatedResults?.horizonDepth, candidateCount: candidates.length });
-  const unavailable = (activeCriteria === 'twoShot' && !calculatedResults?.twoTurnExact)
+  const guaranteed = calculatedResults?.snipes.some(score => score.oneShotProb === 1);
+  const unavailable = (activeCriteria === 'twoShot' && (attempts < 2 || !calculatedResults?.twoTurnExact))
     || (activeCriteria === 'horizon' && !(calculatedResults?.horizonDepth >= 3));
   if ((autoSelect && !manualCriteria) || unavailable) {
-    activeCriteria = recommended;
-    if (unavailable) manualCriteria = false;
-    recCriteriaGroup.querySelectorAll('.btn-toggle').forEach(button => {
-      button.classList.toggle('active', button.dataset.criteria === activeCriteria);
-      button.setAttribute('aria-pressed', String(button.dataset.criteria === activeCriteria));
-    });
-    criteriaDesc.innerHTML = criteriaDescriptions[activeCriteria];
-    criteriaDesc.style.borderLeftColor = activeCriteria === 'minimax' ? '#ef4444'
-      : activeCriteria === 'oneShot' ? '#22c55e' : 'var(--accent-blue)';
+    activeCriteria = guaranteed ? 'oneShot' : chooseCriteria({ attempts, twoTurnExact: calculatedResults?.twoTurnExact,
+      horizonDepth: calculatedResults?.horizonDepth, candidateCount: candidates.length });
+    manualCriteria = false;
   }
-  document.getElementById('autoCriteriaReason').textContent = manualCriteria ? t('dynamic.manualCriteria')
-    : t('dynamic.autoCriteriaReason', { attempts, problems, criterion: t(`criteria.${activeCriteria}`), count: Math.min(4, currentBudget) });
+  updateCriteriaUI(attempts);
+  ranked = calculatedResults && rankRecommendations(calculatedResults, activeCriteria, attempts);
+  renderRecommendations();
+  renderMoveDetails();
+  document.getElementById('autoCriteriaReason').textContent = !attempts ? t('dynamic.previewCriteria')
+    : manualCriteria ? t(attempts === 1 ? 'dynamic.lastCriteria' : 'dynamic.manualCriteria')
+      : t('dynamic.autoCriteriaReason', { attempts, problems, criterion: t(`criteria.${activeCriteria}`) });
   const messages = [];
   let hintAdviceHTML = '';
-  if (hasSolvedGuess(hints, allCards) && candidates.length) {
+  if (hasSolvedGuess(hints, allCards, candidates)) {
     calcRecBtn.disabled = true;
     strategyMsg.textContent = t('dynamic.solved');
     return;
   }
-  if (!candidates.length) messages.push(t('dynamic.noCandidates'));
+  if (!candidates.length) {
+    calcRecBtn.disabled = true;
+    messages.push(t('dynamic.noCandidates'));
+  } else if (calculating) messages.push(t('main.calculating'));
   else if (candidates.length === 1) messages.push(t('dynamic.oneCandidate', { card: escapeHTML(localizeCardName(candidates[0])) }));
   else if (!calculatedResults) messages.push(t('dynamic.calculatePrompt', { count: candidates.length }));
   else {
-    const best = guaranteed ? sortScores(calculatedResults.snipes, 'oneShot')[0]
-      : sortScores([...calculatedResults.snipes, ...calculatedResults.scouts], activeCriteria)[0];
-    if (best?.oneShotProb >= 1 - 1e-10) messages.push(t('dynamic.guaranteed', { card: `<strong>${escapeHTML(localizeCardName(best.card))}</strong>` }));
-    else if (best) messages.push(t(activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : best.twoShotProb === null ? 'dynamic.bestOneShotCompact' : 'dynamic.bestCompact', {
-      card: `<strong>${escapeHTML(localizeCardName(best.card))}</strong>`,
-      oneShot: `${(best.oneShotProb * 100).toFixed(2)}%`,
-      twoShot: `${((best.twoShotProb ?? 0) * 100).toFixed(2)}%`,
-      count: calculatedResults.horizonDepth,
-      probability: `${((best.horizonProb ?? 0) * 100).toFixed(2)}%`,
-      estimate: calculatedResults.horizonExact ? '' : ` (${t('dynamic.estimate')})`
-    }));
+    const best = ranked.best;
+    const summaryKey = guaranteed ? 'dynamic.guaranteed'
+      : ranked.final ? 'dynamic.bestOneShotCompact'
+        : activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : 'dynamic.bestCompact';
+    if (!best) messages.push(t('dynamic.noOptions'));
+    else {
+      messages.push(t(summaryKey, {
+        card: `<strong>${escapeHTML(localizeCardName(best.card))}</strong>`,
+        oneShot: `${(best.oneShotProb * 100).toFixed(2)}%`,
+        twoShot: `${(best.twoShotProb * 100).toFixed(2)}%`,
+        count: calculatedResults.horizonDepth,
+        probability: `${((best.horizonProb ?? 0) * 100).toFixed(2)}%`,
+        estimate: calculatedResults.horizonExact ? '' : ` (${t('dynamic.estimate')})`
+      }));
+      if (!candidates.includes(best.card)) messages.push(t('main.filterOff'));
+    }
     // Hint value is measured for the current candidate state. Future challenge
     // count raises the scarcity threshold; it never assigns one hint per problem.
     const hintAdvice = recommendHintUse({
@@ -961,7 +916,7 @@ function updateHintStrategy(autoSelect = false) {
     });
     if (calculatedResults.hint && remainingHints && !guaranteed) {
       const notice = formatHintAdvice(hintAdvice, calculatedResults.hint);
-      hintAdviceHTML = `<aside class="hint-advice" aria-live="polite" data-decision="${hintAdvice.decision}">
+      hintAdviceHTML = `<aside class="hint-advice" data-decision="${hintAdvice.decision}">
         <strong>${escapeHTML(notice.title)}</strong>
         <p>${escapeHTML(notice.reason)}</p>
         ${notice.detail ? `<p class="hint-metrics">${escapeHTML(notice.detail)}</p>` : ''}
@@ -969,18 +924,29 @@ function updateHintStrategy(autoSelect = false) {
     }
   }
   strategyMsg.innerHTML = messages.map((message, index) => `<p class="${index === 0 ? 'strategy-result' : 'strategy-advice'}">${message}</p>`).join('') + hintAdviceHTML;
-  strategyMsg.classList.toggle('guaranteed-result', calculatedResults?.snipes.some(score => score.oneShotProb >= 1 - 1e-10) ?? false);
+  strategyMsg.classList.toggle('guaranteed-result', Boolean(guaranteed));
+  if (ranked?.best && candidates.length > 1) {
+    const card = ranked.best.card;
+    const record = document.createElement('button');
+    record.type = 'button';
+    record.className = 'record-recommendation';
+    record.dataset.cardId = card.id;
+    record.textContent = t('main.selectRecommendation');
+    record.addEventListener('click', () => selectCard(card));
+    strategyMsg.querySelector('.strategy-result').append(' ', record);
+  }
 }
 
 for (const input of [totalAttemptsLeft, hintsLeft, problemsLeft]) {
   input.addEventListener('change', () => {
     input.value = budget(input.value, input === problemsLeft ? 1 : 0);
-    persistSession(); updateHintStrategy(true);
-    if (calculatedResults || solverWorker) calculateRecommendations();
+    persistSession();
+    if (calculatedResults || calculating) calculateRecommendations();
+    else updateHintStrategy(true);
   });
 }
-document.getElementById('candidateSearch').addEventListener('input', () => { candidateLimit = CANDIDATE_PAGE_SIZE; renderCandidatePage(); });
-document.getElementById('showMoreCandidates').addEventListener('click', () => { candidateLimit += CANDIDATE_PAGE_SIZE; renderCandidatePage(); });
+candidateSearch.addEventListener('input', () => { candidateLimit = CANDIDATE_PAGE_SIZE; renderCandidatePage(); });
+showMoreCandidates.addEventListener('click', () => { candidateLimit += CANDIDATE_PAGE_SIZE; renderCandidatePage(true); });
 
 // Init
 initGameData();

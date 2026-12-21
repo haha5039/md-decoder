@@ -1,23 +1,63 @@
-import { STAT_KEYS, getValidLevels, getTargetRulesLevel, getRevealedValue, getAnswerKey } from './utils.js';
+import { STAT_KEYS, getValidLevels, getTargetRulesLevel, getRevealedValue, getAnswerKey, isFrameMatch } from './utils.js';
 
 // Cards are equiprobable targets. Merge identical behavior only, retaining card multiplicity.
-export const TWO_TURN_LIMIT = 60;
+// Only the hint and deep planners need bit sets. The two-guess score itself
+// uses counts and is exact even for the entire catalog.
+export const PLANNER_LIMIT = 60;
 export const THREE_TURN_LIMIT = 30;
 export const FOUR_TURN_LIMIT = 16;
 export const HINT_TIMING_LIMIT = 12;
-const FRAME_PARTS = ['normal', 'effect', 'fusion', 'synchro', 'xyz', 'link', 'ritual', 'pendulum'];
-const mask = (card) => card.frameType.split('_').reduce((bits, part) => bits | (1 << FRAME_PARTS.indexOf(part)), 0);
-const signature = card => JSON.stringify([card.frameType, getValidLevels(card), getTargetRulesLevel(card), card.attribute, card.race, card.atk, card.def]);
-const matchMask = (guess, target) =>
-  ((guess.frameMask & target.frameMask) ? 1 : 0) |
-  ((guess.levelMask & target.levelMask) ? 2 : 0) |
-  ((guess.card.attribute === target.card.attribute) ? 4 : 0) |
-  ((guess.card.race === target.card.race) ? 8 : 0) |
-  ((guess.card.atk === target.card.atk) ? 16 : 0) |
-  ((guess.card.def === target.card.def) ? 32 : 0);
 
-// Search the existing result branches without changing any matching or
-// automatic-filter semantics. Repeated actions cannot win in a failure branch.
+// The innermost loop visits every guess / target profile pair. Store the
+// frequently read fields together, with integer codes preserving null, ? and 0.
+const FRAME = 0, LEVEL = 1, ATTR = 2, RACE = 3, ATK = 4, DEF = 5;
+const ANSWER = 6, WEIGHT = 7, PLAYABLE = 8, STRIDE = 9;
+const MATCH_PATTERNS = 1 << STAT_KEYS.length;
+
+function indexValue(map, value) {
+  if (!map.has(value)) map.set(value, map.size);
+  return map.get(value);
+}
+
+function prepareCards(cards) {
+  const frames = new Map(), levels = new Map(), publicLevels = new Map();
+  const answers = new Map(), stats = new Map(), profiles = new Map();
+  const levelOptions = [];
+  const records = cards.map(card => {
+    const options = getValidLevels(card);
+    const rules = indexValue(publicLevels, getTargetRulesLevel(card));
+    const level = indexValue(levels, JSON.stringify([rules, options]));
+    levelOptions[level] = { options, rules };
+    const answerKey = indexValue(answers, getAnswerKey(card));
+    return {
+      card, answerKey, key: indexValue(profiles, answerKey + '/' + level),
+      frame: indexValue(frames, card.frameType), level,
+      attribute: indexValue(stats, card.attribute), race: indexValue(stats, card.race),
+      atk: indexValue(stats, card.atk), def: indexValue(stats, card.def)
+    };
+  });
+
+  // The low bits are O/X flags. The high bits encode the public value when a
+  // frame or level matches. Different printed profiles may reveal the same level.
+  const frameNames = [...frames.keys()];
+  const frameStride = frames.size + 1;
+  const frameHits = frameNames.map(guess => Int32Array.from(frameNames, (target, i) =>
+    isFrameMatch({ frameType: target }, guess) ? 1 + MATCH_PATTERNS * (i + 1) : 0));
+  const levelHits = levelOptions.map(guess => Int32Array.from(levelOptions, target =>
+    target.options.some(level => guess.options.includes(level))
+      ? 2 + MATCH_PATTERNS * frameStride * (target.rules + 1) : 0));
+  return { records, frameHits, levelHits, bucketCapacity: MATCH_PATTERNS * frameStride * (publicLevels.size + 1) };
+}
+
+function packTargets(targets, playable) {
+  const rows = new Int32Array(targets.length * STRIDE);
+  targets.forEach((t, i) => {
+    rows.set([t.frame, t.level, t.attribute, t.race, t.atk, t.def, t.answerKey, t.weight,
+      Number(playable.has(t.answerKey))], i * STRIDE);
+  });
+  return rows;
+}
+
 function createPlanner(scores, targets, targetBits) {
   const weights = new Map([[0n, 0]]);
   const weightOf = bits => {
@@ -45,13 +85,10 @@ function createPlanner(scores, targets, targetBits) {
     if (!actionsByKey.has(key)) actionsByKey.set(key, { winBits: score.winBits, branches });
     score.actionKey = key;
   }
-  // Keep exact one/two-turn coverage. For deeper search, a bounded union of
-  // strong actions avoids exponential work on a 9,000-card database.
+  // Keep one/two-turn coverage exact. Limit only deeper searches.
   const exact = actionsByKey.size <= 96;
   const selectedKeys = exact ? new Set(actionsByKey.keys()) : new Set();
   if (!exact) {
-    for (const score of scores) score.twoShotProb = (score.winning
-      + score.branches.reduce((sum, branch) => sum + bestWin(branch), 0)) / targets.reduce((sum, target) => sum + target.weight, 0);
     const rankingScores = scores.map(score => ({ ...score, card: score.group[0].card }));
     for (const metric of ['entropy', 'expected', 'minimax', 'oneShot', 'twoShot']) {
       let count = 0;
@@ -204,14 +241,7 @@ function addHintTiming(scores, targets, targetBits, planner, unknown, turns, opp
 }
 
 export function createSolver(cards) {
-  const frameCodes = new Map([...new Set(cards.map(card => card.frameType))].map((frame, index) => [frame, index + 1]));
-  const records = cards.map(card => ({
-    card, key: signature(card), answerKey: getAnswerKey(card), frameMask: mask(card),
-    frameCode: frameCodes.get(card.frameType),
-    levelMask: getValidLevels(card).reduce((bits, level) => bits | (1 << level), 0),
-    rulesLevel: getTargetRulesLevel(card)
-  }));
-  const bucketCapacity = 64 * (frameCodes.size + 1);
+  const { records, frameHits, levelHits, bucketCapacity } = prepareCards(cards);
 
   return function solve({ candidateIds, guessedIds = [], revealedStats = [], attempts = 2,
     remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts }) {
@@ -225,7 +255,9 @@ export function createSolver(cards) {
       if (target) target.weight++;
       else targetsByKey.set(record.key, { ...record, weight: 1 });
     }
-    const targets = [...targetsByKey.values()];
+    // A printed 0 and a normal printed level can share all six public values.
+    // Adjacent equal answers can be accumulated per observed branch in one pass.
+    const targets = [...targetsByKey.values()].sort((a, b) => a.answerKey - b.answerKey);
     const total = targets.reduce((sum, target) => sum + target.weight, 0);
     const availableByKey = new Map();
     for (const record of records) {
@@ -234,71 +266,91 @@ export function createSolver(cards) {
       availableByKey.get(record.key).push(record);
     }
     const groups = [...availableByKey.values()];
-    const twoTurnExact = total > 0 && targets.length <= TWO_TURN_LIMIT;
+    const availableAnswers = new Set(groups.map(group => group[0].answerKey));
+    const usePlanner = targets.length <= PLANNER_LIMIT;
+    const twoTurnExact = total > 0;
+    const rows = packTargets(targets, availableAnswers);
     const requestedDepth = Math.max(1, Math.min(4, Math.floor(Number(attempts) || 1)));
     const horizonDepth = requestedDepth >= 4 && targets.length <= FOUR_TURN_LIMIT ? 4
       : requestedDepth >= 3 && targets.length <= THREE_TURN_LIMIT ? 3
         : requestedDepth >= 2 && twoTurnExact ? 2 : 1;
+    const hintDepth = usePlanner ? horizonDepth : 1;
     const collectTiming = targets.length <= HINT_TIMING_LIMIT && horizonDepth >= 2 && remainingHints > 0;
     const scores = [];
     if (!total) return { snipes: [], scouts: [], twoTurnExact: false, total, hint: null, durationMs: 0 };
     const counts = new Int32Array(bucketCapacity);
     const touched = [];
-    const targetBits = twoTurnExact ? targets.map((_, index) => 1n << BigInt(index)) : [];
+    const nextWins = new Int32Array(bucketCapacity);
+    const branchAnswer = new Int32Array(bucketCapacity);
+    const branchWeight = new Int32Array(bucketCapacity);
+    const targetBits = usePlanner ? targets.map((_, index) => 1n << BigInt(index)) : [];
 
     for (const group of groups) {
       const guess = group[0];
-      const branches = twoTurnExact ? new Map() : null;
+      const frameResults = frameHits[guess.frame];
+      const levelResults = levelHits[guess.level];
+      const branches = usePlanner ? new Map() : null;
       const winningTargets = [];
       let winning = 0;
-      let eliminated = 0;
       let winBits = 0n;
       touched.length = 0;
-      for (let j = 0; j < targets.length; j++) {
-        const target = targets[j];
-        const profile = matchMask(guess, target);
-        if (guess.answerKey === target.answerKey) {
-          winning += target.weight;
+      for (let j = 0, p = 0; j < targets.length; j++, p += STRIDE) {
+        const answer = rows[p + ANSWER];
+        const weight = rows[p + WEIGHT];
+        if (guess.answerKey === answer) {
+          winning += weight;
           winningTargets.push(j);
-          if (twoTurnExact) winBits |= targetBits[j];
+          if (usePlanner) winBits |= targetBits[j];
           continue;
         }
-        const survivesAutomaticLevel = !(profile & 2) || target.rulesLevel === guess.rulesLevel;
-        if (!survivesAutomaticLevel) {
-          eliminated += target.weight;
-          continue;
+        const key = frameResults[rows[p + FRAME]] + levelResults[rows[p + LEVEL]]
+          + ((guess.attribute === rows[p + ATTR]) << ATTR)
+          + ((guess.race === rows[p + RACE]) << RACE)
+          + ((guess.atk === rows[p + ATK]) << ATK)
+          + ((guess.def === rows[p + DEF]) << DEF);
+        if (counts[key] === 0) {
+          touched.push(key);
+          branchAnswer[key] = -1;
         }
-        // A frame match reveals the target's full frame, including Pendulum.
-        const key = profile + ((profile & 1) ? 64 * target.frameCode : 0);
-        if (counts[key] === 0) touched.push(key);
-        counts[key] += target.weight;
-        if (twoTurnExact) branches.set(key, (branches.get(key) || 0n) | targetBits[j]);
+        counts[key] += weight;
+        // A follow-up can win the largest playable answer class in this
+        // branch. The first card itself can never win in a failure branch.
+        if (rows[p + PLAYABLE]) {
+          if (branchAnswer[key] !== answer) {
+            branchAnswer[key] = answer;
+            branchWeight[key] = 0;
+          }
+          branchWeight[key] += weight;
+          if (branchWeight[key] > nextWins[key]) nextWins[key] = branchWeight[key];
+        }
+        if (usePlanner) branches.set(key, (branches.get(key) || 0n) | targetBits[j]);
       }
       let entropy = winning ? -(winning / total) * Math.log2(winning / total) : 0;
-      if (eliminated) entropy -= (eliminated / total) * Math.log2(eliminated / total);
-      let squares = eliminated * total;
-      let minimax = eliminated ? total : 0;
+      let winsWithinTwo = winning;
+      let squares = 0;
+      let minimax = 0;
       for (const key of touched) {
         const count = counts[key];
         const probability = count / total;
         entropy -= probability * Math.log2(probability);
         squares += count * count;
         minimax = Math.max(minimax, count);
+        winsWithinTwo += nextWins[key];
+        nextWins[key] = 0;
         counts[key] = 0;
       }
-      const eliminationProb = eliminated / total;
-      scores.push({ group, entropy, adjustedEntropy: entropy - eliminationProb * 2, expectedRemaining: squares / total, minimax,
-        oneShotProb: winning / total, twoShotProb: null, eliminationProb, winning,
-        winningTargets, winBits, branches: twoTurnExact ? [...branches.values()] : null,
+      scores.push({ group, entropy, expectedRemaining: squares / total, minimax,
+        outcomeCount: touched.length + Number(winning > 0),
+        oneShotProb: winning / total, twoShotProb: winsWithinTwo / total, winning,
+        winningTargets, winBits, branches: usePlanner ? [...branches.values()] : null,
         branchProfiles: collectTiming ? [...branches.entries()] : null });
     }
 
-    const allBits = twoTurnExact ? targetBits.reduce((bits, bit) => bits | bit, 0n) : 0n;
-    const planner = twoTurnExact ? createPlanner(scores, targets, targetBits) : null;
+    const allBits = usePlanner ? targetBits.reduce((bits, bit) => bits | bit, 0n) : 0n;
+    const planner = usePlanner ? createPlanner(scores, targets, targetBits) : null;
     if (planner) {
       const horizonScores = new Map();
       for (const score of scores) {
-        score.twoShotProb = (score.winning + score.branches.reduce((sum, branch) => sum + planner.bestWin(branch), 0)) / total;
         if (horizonDepth > 2 && !planner.selectedKeys.has(score.actionKey)) {
           score.horizonProb = null; score.horizonExpectedAttempts = null;
           continue;
@@ -357,19 +409,19 @@ export function createSolver(cards) {
         currentOneShotProb,
         expectedOneShotProb,
         oneShotGain: Math.max(0, expectedOneShotProb - currentOneShotProb),
-        evaluationDepth: horizonDepth,
+        evaluationDepth: hintDepth,
         currentSolveProb: planner ? planner.evaluate(allBits, horizonDepth).wins / total : currentOneShotProb,
         expectedSolveProb: planner ? outcomes.reduce((sum, outcome) => sum + outcome.expectedSolveProb, 0) / unknown.length : expectedOneShotProb,
         currentExpectedAttempts: planner ? planner.evaluate(allBits, horizonDepth).spent / total : null,
         expectedAttemptsAfterHint: planner ? outcomes.reduce((sum, outcome) => sum + outcome.expectedAttempts, 0) / unknown.length : null,
         informationEquivalentAttempts: outcomes.reduce((sum, outcome) => sum + outcome.entropy, 0) / unknown.length
-          / Math.max(0.1, ...scores.map(score => score.adjustedEntropy)),
+          / Math.max(0.1, ...scores.map(score => score.entropy)),
         outcomes
       };
       hint.solveGain = Math.max(0, hint.expectedSolveProb - hint.currentSolveProb);
       hint.attemptsSaved = planner ? Math.max(0, hint.currentExpectedAttempts - hint.expectedAttemptsAfterHint) : null;
       hint.guessedCount = used.size;
-      hint.exact = horizonDepth <= 2 || planner?.exact === true;
+      hint.exact = hintDepth <= 2 || planner?.exact === true;
       if (collectTiming) {
         addHintTiming(scores, targets, targetBits, planner, unknown, horizonDepth,
           getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft));
@@ -381,14 +433,14 @@ export function createSolver(cards) {
     const snipes = [], scouts = [];
     for (const { group, branches, branchProfiles, winBits, actionKey, hintActionKey, winning, winningTargets, ...score } of scores) {
       for (const { card } of group) {
-        const item = { card, profileKey: group[0].key, equivalentChoices: group.length, ...score };
+        const item = { card, profileKey: group[0].card.id, equivalentChoices: group.length, winningCount: winning, ...score };
         // Different card IDs may be accepted only when all six exact values agree.
         (score.oneShotProb > 0 ? snipes : scouts).push(item);
       }
     }
     return {
       snipes, scouts, twoTurnExact, horizonDepth, horizonExact: horizonDepth <= 2 || planner?.exact,
-      planningAttempts: requestedDepth, profileCount: targets.length, total, hint,
+      planningAttempts: requestedDepth, profileCount: targets.length, answerCount: new Set(targets.map(target => target.answerKey)).size, total, hint,
       bestGuessExpectedRemaining: Math.min(...scores.map(score => score.expectedRemaining)),
       durationMs: performance.now() - started
     };
@@ -404,8 +456,8 @@ export function sortScores(list, criteria) {
       || (a.horizonExpectedAttempts ?? Infinity) - (b.horizonExpectedAttempts ?? Infinity);
     else if (criteria === 'expected') difference = a.expectedRemaining - b.expectedRemaining;
     else if (criteria === 'minimax') difference = a.minimax - b.minimax;
-    else difference = (b.adjustedEntropy ?? b.entropy) - (a.adjustedEntropy ?? a.entropy);
-    return difference || (a.eliminationProb ?? 0) - (b.eliminationProb ?? 0) || b.oneShotProb - a.oneShotProb || a.expectedRemaining - b.expectedRemaining || b.entropy - a.entropy || a.card.id - b.card.id;
+    else difference = b.entropy - a.entropy;
+    return difference || b.oneShotProb - a.oneShotProb || a.expectedRemaining - b.expectedRemaining || b.entropy - a.entropy || a.card.id - b.card.id;
   });
 }
 
@@ -413,7 +465,7 @@ export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candi
   if (attempts <= 1) return 'oneShot';
   if (attempts >= 3 && horizonDepth >= 3) return 'horizon';
   if (attempts === 2 && twoTurnExact) return 'twoShot';
-  return candidateCount <= TWO_TURN_LIMIT ? 'expected' : 'entropy';
+  return candidateCount <= PLANNER_LIMIT ? 'expected' : 'entropy';
 }
 
 export function allocateAttempts(totalAttempts) {

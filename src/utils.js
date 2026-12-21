@@ -66,6 +66,18 @@ export function translateRace(race) {
   return translated === `races.${race}` ? race : translated;
 }
 
+export function renderCardSummary(card) {
+  const levelLabel = card.frameType === 'link' ? 'Lnk' : card.frameType.startsWith('xyz') ? 'Rk' : 'Lv';
+  const level = getTargetRulesLevel(card);
+  const badge = (stat, value, className) => `<span class="stat-badge ${className}" data-stat="${stat}" title="${escapeHTML(t(`stats.${stat}`))}">${escapeHTML(value)}</span>`;
+  return `<span class="candidate-stats">
+    <span class="candidate-stats-row">${badge('frameType', translateFrame(card.frameType), `frame-${card.frameType.toLowerCase().replace('_pendulum', '')}`)}</span>
+    <span class="candidate-stats-row">${badge('attribute', translateAttribute(card.attribute) || '—', 'attr')}${badge('level', level == null ? '—' : `${levelLabel}.${level}`, 'level')}</span>
+    <span class="candidate-stats-row">${badge('race', translateRace(card.race) || '—', 'race')}</span>
+    <span class="candidate-stats-atkdef"><span data-stat="atk" title="${escapeHTML(t('stats.atk'))}">⚔️ ${escapeHTML(formatStat(card.atk))}</span> / <span data-stat="def" title="${escapeHTML(t('stats.def'))}">🛡️ ${escapeHTML(formatStat(card.def))}</span></span>
+  </span>`;
+}
+
 export function renderCardStatsHTML(card) {
   if (card.frameType === 'spell' || card.frameType === 'trap') {
     const typeKR = translateFrame(card.frameType);

@@ -1,4 +1,4 @@
-import { mapFrameType } from './utils.js';
+import { getAnswerKey, getTargetRulesLevel, mapFrameType } from './utils.js';
 
 export const MASTER_DUEL_DATA_URL = 'https://dawnbrandbots.github.io/yaml-yugi/master-duel-raw.json';
 export const YGOPRO_ALL_DATA_URL = 'https://db.ygoprodeck.com/api/v7/cardinfo.php?misc=yes';
@@ -14,7 +14,8 @@ const MASTER_DUEL_NAME_ALIASES = new Map(Object.entries({
   'Empire of Endymion': 'Endymion Empire',
   'Stellarnova Binding': 'Stellarnova Bonds',
   'Synch Realm': 'Synchronized Realm',
-  'Saiba the Soldier Swordsmith': 'Saiba the Fighting Swordsmith'
+  'Saiba the Soldier Swordsmith': 'Saiba the Fighting Swordsmith',
+  'Brise the Lightning Lampreyer of Lukunas': 'Breeze the Electrovore of Rkunas'
 }));
 
 const MASTER_DUEL_IMAGE_OVERRIDES = new Map([
@@ -23,22 +24,53 @@ const MASTER_DUEL_IMAGE_OVERRIDES = new Map([
 
 const FRAMES = new Set(['normal', 'effect', 'fusion', 'synchro', 'xyz', 'link', 'ritual',
   'normal_pendulum', 'effect_pendulum', 'fusion_pendulum', 'synchro_pendulum', 'xyz_pendulum', 'ritual_pendulum', 'spell', 'trap']);
-const isStat = value => value === null || Number.isInteger(value);
+export const isMonster = card => !['spell', 'trap'].includes(card.frameType);
+const isStat = value => Number.isSafeInteger(value) && value >= -1;
+const hasText = value => typeof value === 'string' && value.trim().length > 0;
 export function validateCards(cards) {
   if (!Array.isArray(cards) || !cards.length) throw new Error('카드 데이터가 비어 있습니다.');
   const ids = new Set();
   for (const card of cards) {
-    if (!card || !Number.isInteger(card.id) || ids.has(card.id) || typeof card.name !== 'string' || !card.name || !FRAMES.has(card.frameType)) {
+    if (!card || !Number.isSafeInteger(card.id) || card.id <= 0 || ids.has(card.id) || !hasText(card.name) || !FRAMES.has(card.frameType)) {
       throw new Error('잘못된 카드 데이터입니다. 기존 데이터를 유지합니다.');
     }
     ids.add(card.id);
-    if (!['spell', 'trap'].includes(card.frameType) &&
-      (!card.attribute || !card.race || !isStat(card.atk) || !isStat(card.def) || !isStat(card.level) || (card.level !== null && (card.level < 0 || card.level > 13)))) {
+    if (!isMonster(card)) continue;
+    const link = card.frameType === 'link';
+    if (!hasText(card.attribute) || !hasText(card.race) || !isStat(card.atk)
+      || (link ? card.def !== null : !isStat(card.def))
+      || !Number.isInteger(card.level) || card.level < (link ? 1 : 0) || card.level > 13) {
       throw new Error(`몬스터 스테이터스가 올바르지 않습니다: ${card.name}`);
     }
   }
-  if (!cards.some(card => !['spell', 'trap'].includes(card.frameType))) throw new Error('몬스터 데이터가 없습니다.');
+  if (!cards.some(isMonster)) throw new Error('몬스터 데이터가 없습니다.');
   return cards;
+}
+
+// Validate generated event data independently of the generic API normalizer.
+export function checkCardUpdate(previous, cards, { allowRemovals = false } = {}) {
+  validateCards(cards);
+  const before = new Map(previous.filter(isMonster).map(card => [card.id, card]));
+  const after = new Map();
+  const added = [], corrected = [], missingImages = [];
+  for (const card of cards) {
+    if (!hasText(card.nameEn) || !hasText(card.type)
+      || (card.image_url != null && !/^https:\/\/[^\s/]+\//.test(card.image_url))) {
+      throw new Error(`Invalid card details for ${card.id}`);
+    }
+    if (!isMonster(card)) continue;
+    if (!getTargetRulesLevel(card)) throw new Error(`Missing rules level for printed zero: ${card.nameEn}`);
+    after.set(card.id, card);
+    if (!card.image_url) missingImages.push(card.id);
+    const old = before.get(card.id);
+    if (!old) added.push(card.id);
+    else if (getAnswerKey(old) !== getAnswerKey(card) || old.level !== card.level) corrected.push(card.id);
+  }
+  const removed = [...before.keys()].filter(id => !after.has(id));
+  if (removed.length && !allowRemovals) {
+    throw new Error(`Missing ${removed.length} previously available monster IDs: ${removed.slice(0, 20).join(', ')}. Check the source before accepting removals.`);
+  }
+  return { added, removed, corrected, missingImages };
 }
 
 export function normalizeCards(english, korean = [], previous = []) {
@@ -54,7 +86,7 @@ export function normalizeCards(english, korean = [], previous = []) {
     const image = card.card_images?.[0]?.image_url_cropped;
     cards.push({ id: card.id, name: ko.get(card.id) || old.get(card.id) || card.name, nameEn: card.name,
       frameType: mapFrameType(card.type, card.frameType), attribute: card.attribute ?? null,
-      level: card.level ?? card.rank ?? card.linkval ?? null, race: card.race, type: card.type,
+      level: card.linkval ?? card.rank ?? card.level ?? null, race: card.race, type: card.type,
       atk: card.atk ?? null, def: card.def ?? null,
       image_url: typeof image === 'string' && image.startsWith('https://') ? image : null });
   }
@@ -73,10 +105,10 @@ export function isCardDecoderEligible(source) {
   return !/collab campaign/i.test(source?.releases || '');
 }
 
-function sourceNumber(value, fallback = null) {
+function sourceNumber(value) {
   if (value === '?' || value === '-1') return -1;
-  const number = Number(value);
-  return Number.isInteger(number) ? number : fallback;
+  if (typeof value === 'number') return value;
+  return hasText(value) && /^\d+$/.test(value.trim()) ? Number(value) : null;
 }
 
 function cardFromMasterDuelSource(source) {
@@ -123,7 +155,7 @@ function cardFromMasterDuelSource(source) {
     nameEn: source.en_name,
     frameType,
     attribute: source.attribute || null,
-    level: sourceNumber(printedLevel, linkValue),
+    level: frameType === 'link' ? linkValue : sourceNumber(printedLevel),
     race,
     type: typeName,
     atk: sourceNumber(source.atk),
@@ -142,46 +174,49 @@ export function mergeMasterDuelCards(masterDuelRecords, ygoproCards, previous = 
     if (!byName.has(key)) byName.set(key, []);
     byName.get(key).push(card);
   }
-  const previousNames = new Map(previous.map(card => [card.id, card.name]));
+  const previousById = new Map(previous.map(card => [card.id, card]));
   const previousByName = new Map();
   for (const card of previous) {
-    const key = normalizeCardName(card.nameEn);
-    if (!previousByName.has(key)) previousByName.set(key, []);
-    previousByName.get(key).push(card);
+    for (const key of new Set([card.nameEn, card.alternateNameEn].filter(Boolean).map(normalizeCardName))) {
+      if (!previousByName.has(key)) previousByName.set(key, []);
+      previousByName.get(key).push(card);
+    }
   }
   const seenSources = new Set();
   const seenIds = new Set();
   const cards = [];
   const unmatched = [];
   for (const source of masterDuelRecords) {
-    if (!source?.en_name || !isCardDecoderEligible(source)) continue;
+    if (!isCardDecoderEligible(source)) continue;
+    if (!hasText(source?.en_name)) throw new Error('Missing Master Duel card name.');
     const sourceKey = source.title || `${source.en_name}:${source.main || ''}`;
     if (seenSources.has(sourceKey)) continue;
     seenSources.add(sourceKey);
-    const lookupName = MASTER_DUEL_NAME_ALIASES.get(source.en_name) || source.en_name;
+    const sourceName = normalizeCardName(source.en_name);
+    const alias = normalizeCardName(MASTER_DUEL_NAME_ALIASES.get(source.en_name));
     const sourceCard = source.yugipedia_page_id ? cardFromMasterDuelSource(source) : null;
-    const details = byName.get(normalizeCardName(lookupName)) || [];
-    const card = details.find(item => sourceCard && mapFrameType(item.type, item.frameType) === sourceCard.frameType) || details[0];
-    if (card && sourceCard && sourceCard.frameType !== mapFrameType(card.type, card.frameType)) {
-      if (!seenIds.has(sourceCard.id)) {
-        seenIds.add(sourceCard.id);
-        cards.push(sourceCard);
-      }
-      continue;
-    }
-    const previousCards = previousByName.get(normalizeCardName(lookupName)) || [];
-    const previousCard = previousCards.find(item => !sourceCard || item.frameType === sourceCard.frameType) || previousCards[0];
+    const sameFrame = item => !sourceCard || mapFrameType(item.type, item.frameType) === sourceCard.frameType;
+    const card = byName.get(sourceName)?.find(sameFrame) ?? byName.get(alias)?.find(sameFrame);
+    const previousCard = previousByName.get(sourceName)?.find(sameFrame) ?? previousByName.get(alias)?.find(sameFrame);
     const previousImage = previousCard && card?.card_images?.find(image => image.id === previousCard.id);
-    const id = previousImage ? previousCard.id : card?.id;
+    // Keep the saved session ID when a formerly unmatched card gains artwork.
+    const keepSourceId = sourceCard && previousById.has(sourceCard.id);
+    const id = keepSourceId ? sourceCard.id : previousImage ? previousCard.id : card?.id;
     if (!card || seenIds.has(id)) {
-      if (sourceCard) {
-        if (!seenIds.has(sourceCard.id)) {
-          seenIds.add(sourceCard.id);
-          cards.push(sourceCard);
-          continue;
-        }
+      if (!sourceCard) {
+        unmatched.push(source.en_name);
+        continue;
       }
-      if (!card) unmatched.push(source.en_name);
+      // A temporarily missing detail row must not change the identity or art
+      // of a known card. Require an exact name and frame before reusing them.
+      const fallback = !card && previousCard
+        && [previousCard.nameEn, previousCard.alternateNameEn].includes(source.en_name)
+        && !seenIds.has(previousCard.id) ? previousCard : null;
+      const entry = fallback ? { ...sourceCard, id: fallback.id,
+        image_url: sourceCard.image_url || fallback.image_url } : sourceCard;
+      if (seenIds.has(entry.id)) throw new Error(`Conflicting card ID: ${entry.id}`);
+      seenIds.add(entry.id);
+      cards.push(entry);
       continue;
     }
     seenIds.add(id);
@@ -192,7 +227,7 @@ export function mergeMasterDuelCards(masterDuelRecords, ygoproCards, previous = 
     const eventCard = sourceCard && !['spell', 'trap'].includes(sourceCard.frameType) ? sourceCard : {
       frameType: mapFrameType(card.type, card.frameType),
       attribute: card.attribute ?? null,
-      level: card.level ?? card.rank ?? card.linkval ?? null,
+      level: card.linkval ?? card.rank ?? card.level ?? null,
       race: card.race,
       type: card.type,
       atk: card.atk ?? null,
@@ -201,12 +236,14 @@ export function mergeMasterDuelCards(masterDuelRecords, ygoproCards, previous = 
     cards.push({
       ...eventCard,
       id,
-      name: source.ko_name || previousNames.get(id) || card.name,
-      nameEn: card.name,
-      image_url: typeof image === 'string' && image.startsWith('https://') ? image : null
+      name: source.ko_name || previousById.get(id)?.name || card.name,
+      nameEn: keepSourceId ? source.en_name : card.name,
+      ...(card.name !== source.en_name ? { alternateNameEn: keepSourceId ? card.name : source.en_name } : {}),
+      image_url: typeof image === 'string' && image.startsWith('https://') ? image : previousById.get(id)?.image_url ?? null
     });
   }
   if (unmatched.length) throw new Error(`카드 상세 정보와 결합하지 못한 카드가 있습니다: ${unmatched.slice(0, 5).join(', ')}${unmatched.length > 5 ? ` 외 ${unmatched.length - 5}장` : ''}`);
+  if (cards.length !== seenSources.size) throw new Error('서로 다른 카드가 하나의 ID로 병합되었습니다.');
   validateCards(cards);
   if (previous.length && cards.length < previous.length * 0.9) throw new Error('응답 카드 수가 지나치게 적어 업데이트를 중단했습니다.');
   return cards;
@@ -234,5 +271,10 @@ export async function fetchCardManifest(url) {
   const manifest = await fetchJson(url, 30000);
   if (!manifest || !Array.isArray(manifest.cards)) throw new Error('배포된 카드 데이터 형식이 올바르지 않습니다.');
   validateCards(manifest.cards);
+  if (manifest.counts?.cards !== manifest.cards.length
+    || manifest.counts?.monsters !== manifest.cards.filter(isMonster).length
+    || !Number.isFinite(Date.parse(manifest.generatedAt))) {
+    throw new Error('배포된 카드 목록과 기준 정보가 일치하지 않습니다.');
+  }
   return manifest;
 }

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { allCards, dataGeneratedAt } from '../src/cards_data.js';
-import { MASTER_DUEL_DATA_URL, YGOPRO_ALL_DATA_URL, validateCards } from '../src/data.js';
+import { allCards, dataGeneratedAt, monsterCards } from '../src/cards_data.js';
+import { MASTER_DUEL_DATA_URL, YGOPRO_ALL_DATA_URL, checkCardUpdate, validateCards } from '../src/data.js';
+import { buildCardModule } from '../src/catalog.js';
 import { filterCandidatesByHints, getGuessFeedback, hintsFromFeedback } from '../src/utils.js';
 import { makeCard } from './fixtures/cards.js';
 
@@ -45,6 +46,18 @@ test('deployment manifest describes exactly the generated module without fixed c
   assert.equal(manifest.counts.cards, manifest.cards.length);
   assert.equal(manifest.counts.monsters, manifest.cards.filter(isMonster).length);
   assert.deepEqual(manifest.cards, allCards);
+  assert.deepEqual(manifest.cards.filter(isMonster), monsterCards);
+  const generated = await fs.readFile(new URL('../src/cards_data.js', import.meta.url), 'utf8');
+  assert.equal(generated, buildCardModule(manifest.cards, manifest.generatedAt));
+});
+
+test('all current monsters have usable public levels and structurally valid artwork metadata', context => {
+  const { missingImages } = checkCardUpdate([], allCards);
+  context.diagnostic(`Monsters with missing images: ${missingImages.length}`);
+  for (const card of monsterCards) {
+    const feedback = getGuessFeedback(card, card);
+    assert.ok(feedback.won && Object.values(feedback.matches).every(Boolean), `Invalid self-match for ${card.id}`);
+  }
 });
 
 test('current data feedback keeps the true target after source ordering changes', () => {

@@ -21,7 +21,7 @@
         </div>
         <div class="header-actions">
           <nav class="mode-nav">
-            <a href="index.html" class="nav-tab active">
+            <a href="index.html" class="nav-tab active" aria-current="page">
               <span>🔍</span>
               <span data-i18n="nav.solver">추론 도우미</span>
             </a>
@@ -174,7 +174,10 @@
               </div>
             </div>
             <p class="resource-note" data-i18n="main.hintCostNote">최초 공개 항목 1개는 무료 · 이후 새 항목마다 힌트 1회 차감</p>
-            <button id="applyDirectHintBtn" class="btn-primary" data-i18n="main.recordHint">힌트 기록</button>
+            <div class="direct-hint-actions">
+              <button type="button" id="applyDirectHintBtn" class="btn-primary" data-i18n="main.recordHint">힌트 기록</button>
+              <button type="button" id="applyBonusHintBtn" class="btn-secondary" data-i18n="main.recordBonusHint">보너스 힌트 기록</button>
+            </div>
           </div>
 
           <!-- 2. Guess Result Section -->
@@ -184,16 +187,17 @@
             </h3>
             <p class="hint-desc" data-i18n="main.guessDesc" style="margin-bottom: 0.75rem;">6개 항목의 O/X를 기록하세요. 프레임이 처음 맞았을 때만 펜듈럼 여부를 확인합니다.</p>
             <div class="search-container">
-              <input type="text" id="cardSearch" aria-label="카드 이름 검색" data-i18n-aria-label="main.cardSearchLabel" role="combobox" aria-autocomplete="list" aria-controls="searchDropdown" aria-expanded="false" placeholder="카드 이름 검색 (한글/영어 가능)..." data-i18n-placeholder="main.searchPlaceholder" autocomplete="off" style="padding: 0.65rem 1rem; font-size: 0.95rem; border-radius: 8px;">
-              <div id="searchDropdown" class="dropdown hidden" role="listbox" aria-label="검색 결과" data-i18n-aria-label="main.searchResults"></div>
+              <label class="sr-only" for="cardSearch" data-i18n="main.cardSearchLabel">카드 이름 검색</label>
+              <input type="text" id="cardSearch" autocorrect="off" autocapitalize="none" spellcheck="false" aria-label="카드 이름 검색" data-i18n-aria-label="main.cardSearchLabel" role="combobox" aria-autocomplete="list" aria-controls="searchDropdown" aria-expanded="false" placeholder="카드 이름 검색 (한글/영어 가능)..." data-i18n-placeholder="main.searchPlaceholder" autocomplete="off" style="padding: 0.65rem 1rem; font-size: 0.95rem; border-radius: 8px;">
+              <div id="searchDropdown" class="dropdown" hidden role="listbox" aria-label="검색 결과" data-i18n-aria-label="main.searchResults"></div>
             </div>
             
             <div id="selectedCardContainer" class="hidden" style="margin-top: 0.75rem; background: rgba(0, 0, 0, 0.2); border-radius: var(--radius); padding: 0.75rem; border: 1px solid var(--border);">
               <div class="card-display" style="padding: 0.5rem; gap: 0.75rem; background: none;">
-                <img id="selectedCardImg" src="" alt="Selected Card" style="width: 55px; border-radius: 4px; aspect-ratio: 1/1; object-fit: cover;">
+                <img id="selectedCardImg" alt="" style="width: 55px; border-radius: 4px; aspect-ratio: 1/1; object-fit: cover;">
                 <div class="card-info" id="selectedCardInfo" style="min-width: 0;">
                   <h3 id="infoName" style="font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0;">Card Name</h3>
-                  <p id="infoDetails" style="font-size: 0.75rem; line-height: 1.3; margin-top: 0.15rem;">Details</p>
+                  <div id="infoDetails" style="font-size: 0.75rem; line-height: 1.3; margin-top: 0.15rem;"></div>
                 </div>
               </div>
               
@@ -240,6 +244,10 @@
                     <button class="btn-toggle btn-correct" data-val="correct" data-i18n="main.correct" style="padding: 0.45rem 0.75rem; font-size: 0.85rem; border-radius: 8px; font-weight: bold; min-width: 72px;">O (맞음)</button>
                     <button class="btn-toggle btn-wrong" data-val="wrong" data-i18n="main.wrong" style="padding: 0.45rem 0.75rem; font-size: 0.85rem; border-radius: 8px; font-weight: bold; min-width: 72px;">X (틀림)</button>
                   </div>
+                </div>
+                <div id="publicLevelRow" class="frame-kind-row hidden">
+                  <label for="publicLevel" data-i18n="main.publicLevel">공개된 레벨 / 랭크 / 링크</label>
+                  <select id="publicLevel"></select>
                 </div>
                 <!-- race -->
                 <div class="status-row" data-stat="race" style="padding: 0.5rem 0.75rem;">
@@ -294,7 +302,7 @@
             </div>
             <span class="badge" id="candidatesCount" role="status" aria-live="polite">로딩 중...</span>
           </div>
-          <div id="knownStats" class="known-stats" aria-label="밝혀진 정보" data-i18n-aria-label="play.revealed"></div>
+          <div id="knownStats" role="group" class="known-stats" aria-label="밝혀진 정보" data-i18n-aria-label="play.revealed"></div>
           
           <div class="recommendations panel-section mt-4" id="recommendationsSection">
             <div class="rec-header-row">
@@ -305,17 +313,49 @@
               <button id="calcRecBtn" class="btn-calc rec-calc-btn" data-i18n="main.calculate">최적의 카드 계산</button>
             </div>
             
-            <div id="strategyMsg" style="margin-bottom: 1rem;">
+            <div id="strategyMsg" aria-live="polite">
               <p class="strategy-summary">현재 단서를 기반으로 최적의 판단을 계산할 수 있습니다. [최적의 카드 계산]을 눌러 추천 카드를 확인하세요.</p>
             </div>
 
+            <details id="moveDetails" class="move-details" hidden>
+              <summary data-i18n="main.moveDetails">추천 근거 보기</summary>
+              <p id="moveSummary"></p>
+              <div class="table-container" id="moveTable">
+                <table>
+                  <caption class="sr-only" data-i18n="main.chanceCaption">추천 카드의 일치 확률과 힌트 효과</caption>
+                  <thead><tr>
+                    <th scope="col" data-i18n="main.unknownProperty">미공개 항목</th>
+                    <th scope="col" data-i18n="main.matchChance">일치 확률</th>
+                    <th scope="col" data-i18n="main.hintRemaining">힌트로 공개 시 평균 잔여</th>
+                  </tr></thead>
+                  <tbody id="matchChances"></tbody>
+                </table>
+                <p class="resource-note" data-i18n="main.chanceNote">힌트는 미공개 항목 중 하나를 무작위로 공개합니다.</p>
+              </div>
+              <details id="nextMove">
+                <summary id="nextMoveTitle" data-i18n="main.nextMove">다음 한 수 미리보기</summary>
+                <p class="resource-note" data-i18n="main.nextMoveNote">이번에 정답을 맞히지 못했을 때 가능한 판정별로 다음 한 번의 정답 확률을 표시합니다.</p>
+                <div class="follow-ups" tabindex="0" role="region" aria-labelledby="nextMoveTitle">
+                  <table>
+                    <caption class="sr-only" data-i18n="main.nextMove">다음 한 수 미리보기</caption>
+                    <thead><tr>
+                      <th scope="col" data-i18n="main.matched">O 판정 항목</th>
+                      <th scope="col" data-i18n="main.left">잔여</th>
+                      <th scope="col" data-i18n="main.nextPick">다음 카드</th>
+                    </tr></thead>
+                    <tbody id="followUps"></tbody>
+                  </table>
+                </div>
+              </details>
+            </details>
+
             <div class="form-group mt-4" style="margin-bottom: 1rem;">
-              <label data-i18n="main.criteriaTitle" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem; display: block;">추천 최적화 기준 (Judgment Logics)</label>
-              <div class="toggle-group rec-criteria-group" id="recCriteriaGroup" style="margin-bottom: 0.5rem;">
+              <span id="criteriaTitle" data-i18n="main.criteriaTitle" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem; display: block;">추천 비교 기준</span>
+              <div class="toggle-group rec-criteria-group" id="recCriteriaGroup" role="group" aria-labelledby="criteriaTitle" style="margin-bottom: 0.5rem;">
                 <button class="btn-toggle active" data-criteria="entropy" data-i18n="criteria.entropy" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">기대 정보량 (Entropy)</button>
                 <button class="btn-toggle" data-criteria="minimax" data-i18n="criteria.minimax" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">최악 상황 최소화 (Minimax)</button>
                 <button class="btn-toggle" data-criteria="oneShot" data-i18n="criteria.oneShot" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">즉시 정답 확률</button>
-                <button class="btn-toggle" data-criteria="twoShot" data-i18n="criteria.twoShot" disabled title="후보 60장 이하에서 계산합니다." style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">2회 내 성공 확률</button>
+                <button class="btn-toggle" data-criteria="twoShot" data-i18n="criteria.twoShot" disabled style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">2회 내 성공 확률</button>
                 <button class="btn-toggle" data-criteria="horizon" data-i18n="criteria.horizon" disabled>3~4회 내 성공 확률</button>
                 <button class="btn-toggle" data-criteria="expected" data-i18n="criteria.expected" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">평균 잔여 최소 (Average)</button>
               </div>
@@ -339,18 +379,20 @@
           </div>
 
           <div class="candidate-list-container panel-section mt-4">
-            <h3><span data-i18n="main.candidateTitle">정답 후보 리스트</span> (<span id="visibleCandidatesCount">0장 표시</span>)</h3>
-            <label for="candidateSearch" data-i18n="main.searchRemaining">남은 후보에서 검색</label>
-            <input id="candidateSearch" type="search" placeholder="한글·영어 카드 이름" data-i18n-placeholder="main.candidateSearchPlaceholder" autocomplete="off">
-            <p id="candidateNotice" role="alert" hidden></p>
+            <h3><span data-i18n="main.candidateTitle">정답 후보 리스트</span> (<span id="visibleCandidatesCount" role="status">0장 표시</span>)</h3>
+            <search aria-labelledby="candidateSearchLabel">
+            <label id="candidateSearchLabel" for="candidateSearch" data-i18n="main.searchRemaining">남은 후보에서 검색</label>
+            <input id="candidateSearch" autocorrect="off" autocapitalize="none" spellcheck="false" type="search" placeholder="한글·영어 카드 이름" data-i18n-placeholder="main.candidateSearchPlaceholder" autocomplete="off">
+            <p id="candidateNotice" role="status" hidden></p>
+            </search>
             <div id="candidateList" class="card-grid"></div>
-            <button id="showMoreCandidates" class="btn-secondary" data-i18n="main.showMore" hidden>후보 60장 더 보기</button>
+            <button id="showMoreCandidates" class="btn-secondary" type="button" aria-controls="candidateList" hidden>후보 더 보기</button>
           </div>
         </section>
       </main>
       <footer class="app-footer" style="margin-top: 3rem; padding: 2rem 1rem; border-top: 1px solid var(--border); text-align: center; font-size: 0.85rem; color: var(--text-light); line-height: 1.6;">
         <p data-i18n="footer.purpose">본 서비스는 개인적인 학습 및 연구 목적으로 개발되었으며, AI(Antigravity)를 활용하여 제작되었습니다.</p>
-        <p><span data-i18n="footer.data">Master Duel 수록 카드·한국어명·스테이터스는 </span><a href="https://github.com/DawnbrandBots/yaml-yugi" target="_blank" rel="noopener noreferrer" data-i18n="footer.masterDuelLink" style="color: var(--accent-blue); text-decoration: underline;">YAML Yugi</a><span data-i18n="footer.dataBridge">에서 가져오며, </span><a href="https://ygoprodeck.com/api-guide/" target="_blank" rel="noopener noreferrer" data-i18n="footer.dataLink" style="color: var(--accent-blue); text-decoration: underline;">YGOPRODeck API</a><span data-i18n="footer.dataSuffix">의 카드 ID·이미지와 결합합니다.</span></p>
+        <p><span data-i18n="footer.data">Master Duel 수록 카드·한국어명·스테이터스는 </span><a href="https://github.com/DawnbrandBots/yaml-yugi" target="_blank" rel="noopener noreferrer" data-i18n="footer.masterDuelLink" style="color: var(--link-text); text-decoration: underline;">YAML Yugi</a><span data-i18n="footer.dataBridge">에서 가져오며, </span><a href="https://ygoprodeck.com/api-guide/" target="_blank" rel="noopener noreferrer" data-i18n="footer.dataLink" style="color: var(--link-text); text-decoration: underline;">YGOPRODeck API</a><span data-i18n="footer.dataSuffix">의 카드 ID·이미지와 결합합니다.</span></p>
         <p><time id="cardDataDate"></time></p>
         <p data-i18n="footer.updateSchedule">정기 갱신: 매주 월요일 00:00 UTC(한국시간 09:00). 배포 후 새로고침하면 갱신된 데이터가 적용됩니다.</p>
         <p style="margin-top: 0.5rem;"><span data-i18n="footer.repo">GitHub 저장소:</span> <a href="https://github.com/haha5039/md-decoder" target="_blank" style="color: var(--accent-gold); text-decoration: underline; font-weight: bold;">github.com/haha5039/md-decoder</a></p>

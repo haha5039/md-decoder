@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getFrameInput, getFrameResults } from '../src/frame-result.js';
 import { ruleCards } from './fixtures/cards.js';
-import { applyAutomaticMatches, removeInputBatch } from '../src/session.js';
+import { addJudgmentReveals, removeInputBatch } from '../src/session.js';
 import { filterCandidatesByHints, getGuessFeedback, hintsFromFeedback } from '../src/utils.js';
 
 test('ordinary guesses restrict eligible revelations to matching full frames', () => {
@@ -90,7 +90,7 @@ test('all official Pendulum examples keep the target with progressive frame inpu
     assert.equal(input.result, target.frameType);
     const batch = hintsFromFeedback(guess, feedback, 'g').filter(hint => hint.type === 'guess');
     batch[0].attemptCost = 1;
-    const hints = applyAutomaticMatches(batch, [guess], { revealedFrames: { g: input.result } });
+    const hints = addJudgmentReveals(batch, feedback.revealed);
     assert.ok(filterCandidatesByHints(ruleCards, hints).some(card => card.id === target.id));
     assert.equal(hints.find(hint => hint.type === 'direct' && hint.stat === 'frameType').value, target.frameType);
     assert.equal(removeInputBatch(hints, 'g').hintsRefund, 0);
@@ -145,6 +145,6 @@ test('contradictory results and generic Pendulum hints cannot invent or replace 
 test('a positive O alone preserves possible compound targets, and invalid exact results are rejected', () => {
   const cards = ['fusion', 'fusion_pendulum'].map((frameType, index) => ({ id: index + 1, frameType, level: 4 }));
   const batch = [{ type: 'guess', stat: 'frameType', value: 'fusion', isCorrect: true, cardId: 1, batchId: 'g' }];
-  assert.equal(filterCandidatesByHints(cards, applyAutomaticMatches(batch, cards)).length, 2);
-  assert.throws(() => applyAutomaticMatches(batch, cards, { revealedFrames: { g: 'link' } }));
+  assert.equal(filterCandidatesByHints(cards, addJudgmentReveals(batch, {})).length, 2);
+  assert.equal(getFrameInput(cards, cards[0], { judgment: 'correct', pendulum: true, frame: 'link' }).ready, false);
 });
