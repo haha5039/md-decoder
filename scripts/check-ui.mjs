@@ -44,8 +44,35 @@ try {
     await page.locator('#recContainer:not(.hidden) #snipeList button').first().waitFor();
   };
 
+  // Check both the HTML fallback and options populated by the module.
+  const initial = await browser.newPage({ javaScriptEnabled: false });
+  await initial.route('**/*', route => route.request().isNavigationRequest() ? route.continue() : route.abort());
+  await initial.goto(base, { waitUntil: 'domcontentloaded' });
+  assert.equal(await initial.locator('#directAttribute option[value="FIRE"]').textContent(), '화염 (FIRE)');
+  await initial.close();
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.locator('#candidateList button').first().waitFor();
+  const fire = page.locator('#directAttribute option[value="FIRE"]');
+  assert.equal(await fire.textContent(), '화염');
+  await byId('directAttribute').selectOption('FIRE');
+  await byId('localeSelect').selectOption('en');
+  assert.equal(await fire.textContent(), 'FIRE');
+  assert.equal(await byId('directAttribute').inputValue(), 'FIRE');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('#candidateList button').first().waitFor();
+  assert.equal(await fire.textContent(), 'FIRE');
+  await byId('directAttribute').selectOption('FIRE');
+  await byId('localeSelect').selectOption('ko');
+  assert.equal(await byId('directAttribute').inputValue(), 'FIRE');
+  assert.equal(await fire.textContent(), '화염');
+  if (cards.some(c => c.attribute === 'FIRE')) {
+    await click('applyDirectHintBtn');
+    assert.equal(await page.locator('#candidateList [data-stat="attribute"]').first().textContent(), '화염');
+    assert.equal((await stored()).hints[0].value, 'FIRE');
+    await click('resetBtn');
+  }
+  await byId('directAttribute').selectOption('');
+  console.log('FIRE attribute in initial HTML, language switches and filtering passed.');
   assert.equal(await read('candidatesCount'), `${cards.length}장 / ${cards.length}장`);
   await fitsScreen();
   const short = cards.reduce((a, b) => a.name.length <= b.name.length ? a : b);

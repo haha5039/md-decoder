@@ -106,6 +106,7 @@ let sessionValues = {};
 
 function initGameData() {
   renderDataStatus(dataGeneratedAt);
+  populateInputs();
 
   allCards.forEach(card => {
     card.validLevels = getValidLevels(card);
