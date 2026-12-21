@@ -10,7 +10,7 @@ import { nextAction, matchChances, previewFollowUps, RECOMMENDATION_LIMIT } from
 import { chooseCriteria } from './solver.js';
 import { challengeBudget } from './campaign.js';
 import { renderDataStatus } from './data-status.js';
-import { formatHintAdvice } from './hint-advice.js';
+import { formatHintAdvice, finishPercent } from './hint-advice.js';
 import { getFrameInput } from './frame-result.js';
 import { addJudgmentReveals, getPublicLevelOptions, budget, consumeAttempt, createBatchId, recordDirectHints, nextChallenge, parseStatInput, removeInputBatch, saveSession, restoreSession, hasSolvedGuess } from './session.js';
 
@@ -28,6 +28,7 @@ let answerCount = 0;
 let activeCriteria = 'entropy';
 let manualCriteria = false;
 let calculating = false;
+let progress = null;
 let solverWorker = null;
 let calculationId = 0;
 const CANDIDATE_PAGE_SIZE = 60;
@@ -58,6 +59,9 @@ const appliedHintsList = document.getElementById('appliedHintsList');
 const resetBtn = document.getElementById('resetBtn');
 const undoHintBtn = document.getElementById('undoHintBtn');
 const calcRecBtn = document.getElementById('calcRecBtn');
+const searchProgress = document.getElementById('searchProgress');
+const searchWork = document.getElementById('searchWork');
+const searchStage = document.getElementById('searchStage');
 const recContainer = document.getElementById('recContainer');
 const snipeList = document.getElementById('snipeList');
 const scoutList = document.getElementById('scoutList');
@@ -98,6 +102,7 @@ initializeI18n(() => {
   showInputMessage('');
   document.getElementById('sessionStatus').textContent = t(sessionMessage, sessionValues);
   calcRecBtn.textContent = t(calculating ? 'main.calculating' : 'main.calculate');
+  if (calculating) renderProgress(progress);
   updateHintStrategy();
 });
 const refreshTheme = initializeTheme();
@@ -628,6 +633,7 @@ if (undoHintBtn) {
 }
 
 function updateCriteriaUI(attempts) {
+  recCriteriaGroup.querySelector('[data-criteria="plan"]').hidden = !calculatedResults?.planning;
   const afterHint = recCriteriaGroup.querySelector('[data-criteria="afterHint"]');
   afterHint.hidden = !calculatedResults?.canPlanHint;
   const two = recCriteriaGroup.querySelector('[data-criteria="twoShot"]');
@@ -636,14 +642,16 @@ function updateCriteriaUI(attempts) {
   const horizon = recCriteriaGroup.querySelector('[data-criteria="horizon"]');
   horizon.disabled = !(calculatedResults?.horizonDepth >= 3);
   horizon.textContent = horizon.disabled ? t('criteria.horizon')
-    : t('dynamic.horizonWin', { count: calculatedResults.horizonDepth });
+    : t('criteria.noHintHorizon', { count: calculatedResults.horizonDepth });
   horizon.title = !calculatedResults ? t('dynamic.criteriaPending') : horizon.disabled ? t('dynamic.horizonLimit') : '';
   for (const button of recCriteriaGroup.querySelectorAll('[data-criteria]')) {
-    const active = button.dataset.criteria === activeCriteria;
+    const active = button.dataset.criteria === activeCriteria && (!calculating || manualCriteria);
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   }
-  criteriaDesc.innerHTML = `<strong>${t('criteria.' + activeCriteria)}</strong> · ${t('criteriaDesc.' + activeCriteria)}`;
+  criteriaDesc.hidden = calculating && !manualCriteria;
+  const description = activeCriteria === 'plan' && ranked?.best?.plan?.urgent ? 'planUrgent' : activeCriteria;
+  criteriaDesc.innerHTML = `<strong>${t('criteria.' + activeCriteria)}</strong> · ${t('criteriaDesc.' + description)}`;
 }
 
 function getRecommendationLimit(container) {
@@ -674,12 +682,18 @@ function renderRecommendationList(list, container) {
       chance: (100 * item.hintTiming.waitProb).toFixed(2) + '%',
       estimate: item.hintTiming.exact ? '' : ` (${t('dynamic.estimate')})`
     });
-    const primaryText = activeCriteria === 'entropy' ? entropyText
+    const planText = item.plan && t('dynamic.planWin', {
+      count: calculatedResults.horizonDepth, chance: finishPercent(item.plan.prob),
+      estimate: calculatedResults.planning.exact ? '' : ` (${t('dynamic.estimate')})`
+    });
+    const primaryText = activeCriteria === 'plan' ? planText : activeCriteria === 'entropy' ? entropyText
       : activeCriteria === 'minimax' ? minimaxText
         : activeCriteria === 'oneShot' ? oneShotText
           : activeCriteria === 'twoShot' ? twoShotText : activeCriteria === 'afterHint' ? hintText
             : activeCriteria === 'horizon' ? horizonText : expectedText;
-    const secondaryText = activeCriteria === 'oneShot'
+    const secondaryText = activeCriteria === 'plan' ? t('dynamic.planSpend', {
+      attempts: item.plan.attempts.toFixed(2), hints: item.plan.hints.toFixed(2)
+    }) : activeCriteria === 'oneShot'
       ? expectedText
       : item.oneShotProb > 0 ? oneShotText : '';
     const count = item.winningCount || item.equivalentChoices;
@@ -796,6 +810,16 @@ recCriteriaGroup.addEventListener('click', (e) => {
 // ------------------------------------------------------------------
 // RECOMMENDATION SOLVER
 // ------------------------------------------------------------------
+function renderProgress(value) {
+  progress = value;
+  searchProgress.hidden = !calculating;
+  searchStage.textContent = value ? t('progress.' + value.stage, value) : t('main.calculating');
+  if (value) {
+    searchWork.max = value.total;
+    searchWork.value = value.done;
+  } else searchWork.removeAttribute('value');
+}
+
 function cancelCalculation() {
   calculationId++;
   if (calculating) {
@@ -803,6 +827,7 @@ function cancelCalculation() {
     solverWorker = null;
   }
   calculating = false;
+  renderProgress(null);
   calcRecBtn.disabled = false;
   calcRecBtn.textContent = t('main.calculate');
 }
@@ -817,12 +842,17 @@ function requestSolver() {
   const worker = new Worker(new URL('./solver.worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = ({ data }) => {
     if (worker !== solverWorker || data.id !== calculationId) return;
+    if (data.progress) {
+      renderProgress(data.progress);
+      return;
+    }
     if (data.error) {
       cancelCalculation();
       strategyMsg.textContent = t('dynamic.calcFailed', { error: data.error });
       return;
     }
     calculating = false;
+    renderProgress(null);
     calcRecBtn.disabled = false;
     calcRecBtn.textContent = t('main.calculate');
     calculatedResults = hydrateSolverResult(data.result);
@@ -847,6 +877,7 @@ function calculateRecommendations() {
   manualCriteria = false;
   calculatedResults = null;
   calculating = true;
+  renderProgress(null);
   calcRecBtn.disabled = true;
   calcRecBtn.textContent = t('main.calculating');
   updateHintStrategy(true);
@@ -871,6 +902,24 @@ function calculateRecommendations() {
   }
 }
 calcRecBtn.addEventListener('click', calculateRecommendations);
+document.getElementById('stopSearch').addEventListener('click', () => {
+  cancelCalculation();
+  updateHintStrategy(true);
+  calcRecBtn.focus({ preventScroll: true });
+});
+
+function renderPlanComparison({ caption, rows, selected }) {
+  const columns = ['first', 'chance', 'guesses', 'hints'];
+  return `<table class="hint-metrics plan-comparison">
+    <caption>${escapeHTML(caption)}</caption>
+    <thead><tr>${columns.map(key => `<th scope="col">${escapeHTML(t('planColumn.' + key))}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(({ label, chance, attempts, hints }, i) => `
+      <tr${selected === i ? ' class="recommended"' : ''}>
+        <th scope="row">${escapeHTML(label)}</th>
+        <td>${escapeHTML(chance)}</td><td>${attempts}</td><td>${hints}</td>
+      </tr>`).join('')}</tbody>
+  </table>`;
+}
 
 function updateHintStrategy(autoSelect = false) {
   const attempts = budget(totalAttemptsLeft.value);
@@ -879,6 +928,7 @@ function updateHintStrategy(autoSelect = false) {
   const plan = calculatedResults?.budget ?? challengeBudget(attempts, problems);
   const { available, reserved, shortfall } = plan;
   const unavailable = (activeCriteria === 'twoShot' && (available < 2 || !calculatedResults?.twoTurnExact))
+    || (activeCriteria === 'plan' && !calculatedResults?.planning)
     || (activeCriteria === 'afterHint' && !calculatedResults?.canPlanHint)
     || (activeCriteria === 'horizon' && !(calculatedResults?.horizonDepth >= 3));
   if (unavailable) manualCriteria = false;
@@ -887,12 +937,13 @@ function updateHintStrategy(autoSelect = false) {
   else if ((autoSelect && !manualCriteria) || unavailable) {
     activeCriteria = chooseCriteria({ attempts: available, candidateCount: candidates.length });
   }
-  updateCriteriaUI(available);
   ranked = action?.ranked;
+  updateCriteriaUI(available);
   const guaranteed = ranked?.guaranteed;
   renderRecommendations();
   renderMoveDetails();
-  document.getElementById('autoCriteriaReason').textContent = !attempts ? t('dynamic.previewCriteria')
+  document.getElementById('autoCriteriaReason').textContent = calculating && !manualCriteria ? t('dynamic.comparing')
+    : !attempts ? t('dynamic.previewCriteria')
     : manualCriteria ? t(available === 1 ? 'dynamic.lastCriteria' : 'dynamic.manualCriteria')
       : t('dynamic.autoCriteriaReason', { attempts, problems, criterion: t(`criteria.${activeCriteria}`) });
   const messages = [];
@@ -912,15 +963,18 @@ function updateHintStrategy(autoSelect = false) {
   if (!candidates.length) {
     calcRecBtn.disabled = true;
     messages.push(t('dynamic.noCandidates'));
-  } else if (calculating) messages.push(t('main.calculating'));
-  else if (candidates.length === 1) messages.push(t('dynamic.oneCandidate', { card: escapeHTML(localizeCardName(candidates[0])) }));
+  } else if (calculating) {
+    strategyMsg.replaceChildren();
+    return;
+  } else if (candidates.length === 1) messages.push(t('dynamic.oneCandidate', { card: escapeHTML(localizeCardName(candidates[0])) }));
   else if (!calculatedResults) messages.push(t('dynamic.calculatePrompt', { count: candidates.length }));
   else {
     const best = ranked.best;
     const summaryKey = guaranteed ? 'dynamic.guaranteed'
       : ranked.final ? 'dynamic.bestOneShotCompact'
-        : activeCriteria === 'afterHint' ? 'dynamic.bestAfterHint'
-          : activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : 'dynamic.bestCompact';
+        : activeCriteria === 'plan' ? 'dynamic.bestPlan'
+          : activeCriteria === 'afterHint' ? 'dynamic.bestAfterHint'
+            : activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : 'dynamic.bestCompact';
     if (!best) messages.push(t('dynamic.noOptions'));
     else {
       messages.push(t(summaryKey, {
@@ -928,8 +982,10 @@ function updateHintStrategy(autoSelect = false) {
         oneShot: `${(best.oneShotProb * 100).toFixed(2)}%`,
         twoShot: `${(best.twoShotProb * 100).toFixed(2)}%`,
         count: calculatedResults.horizonDepth,
-        probability: `${((activeCriteria === 'afterHint' ? best.hintTiming.waitProb : best.horizonProb ?? 0) * 100).toFixed(2)}%`,
-        estimate: (activeCriteria === 'afterHint' ? best.hintTiming.exact : calculatedResults.horizonExact)
+        probability: activeCriteria === 'plan' ? finishPercent(best.plan.prob)
+          : `${((activeCriteria === 'afterHint' ? best.hintTiming.waitProb : best.horizonProb ?? 0) * 100).toFixed(2)}%`,
+        estimate: (activeCriteria === 'plan' ? calculatedResults.planning.exact
+          : activeCriteria === 'afterHint' ? best.hintTiming.exact : calculatedResults.horizonExact)
           ? '' : ` (${t('dynamic.estimate')})`
       }));
       if (!candidates.includes(best.card)) messages.push(t('main.filterOff'));
@@ -948,7 +1004,8 @@ function updateHintStrategy(autoSelect = false) {
       hintAdviceHTML = `<aside class="hint-advice" data-decision="${hintAdvice.decision}">
         <strong>${escapeHTML(notice.title)}</strong>
         <p>${escapeHTML(notice.reason)}</p>
-        ${notice.detail ? `<p class="hint-metrics">${escapeHTML(notice.detail)}</p>` : ''}
+        ${notice.comparison ? renderPlanComparison(notice.comparison)
+          : notice.detail ? `<p class="hint-metrics">${escapeHTML(notice.detail)}</p>` : ''}
       </aside>`;
     }
   }

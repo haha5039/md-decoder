@@ -4,7 +4,7 @@ const percent = value => `${(Math.max(0, Number(value) || 0) * 100).toFixed(2)}%
 
 // Tiny joint chances can both round to 0.00%. Keep the distinction visible
 // and don't present a near-certainty as a guarantee.
-function finishPercent(value) {
+export function finishPercent(value) {
   if (value <= 0) return '0%';
   if (value >= 1 - 1e-12) return '100%';
   const p = value * 100;
@@ -15,14 +15,32 @@ function finishPercent(value) {
 // One decision with one explanation and one set of relevant metrics.
 export function formatHintAdvice(advice, hint) {
   const title = advice.reason === 'firstJudgment' ? t('hintAdvice.firstJudgment')
-    : advice.reason === 'waitForJudgment' && advice.timing?.waitHints > 0 ? t('hintAdvice.wait')
+    : advice.decision === 'save' && (advice.timing?.waitHints > 0 || advice.plan?.wait.hints > 0) ? t('hintAdvice.wait')
       : t(`hintAdvice.${advice.decision}`);
-  const reason = t(`hintReason.${advice.reason}`, { needed: advice.needed, count: advice.reachable });
+  let reason = t(`hintReason.${advice.reason}`, { needed: advice.needed, count: advice.reachable });
   if (!hint || advice.decision === 'unavailable') return { title, reason, detail: '' };
 
   const timing = advice.timing;
   let detail;
-  if (advice.finish) {
+  if (advice.plan) {
+    const { now, wait, count, limit, exact } = advice.plan;
+    const row = (label, result) => ({
+      label: t(label), chance: finishPercent(result.prob),
+      attempts: result.attempts.toFixed(2), hints: result.hints.toFixed(2)
+    });
+    const use = advice.decision === 'use';
+    const [chosen, other] = use ? [now, wait] : [wait, now];
+    if (chosen.urgent && chosen.prob - other.prob >= 0.0001) {
+      reason = t('hintReason.planChance', { count });
+    } else if (chosen.hints < other.hints - 0.01 && chosen.attempts > other.attempts + 0.01) {
+      reason = t('hintReason.planConserve', { hints: (other.hints - chosen.hints).toFixed(2) });
+    } else if (chosen.attempts < other.attempts - 0.01) {
+      reason = t('hintReason.planAttempts', { saved: (other.attempts - chosen.attempts).toFixed(2) });
+    }
+    const caption = t('hintMetrics.plan', { count, limit, estimate: exact ? '' : ` (${t('dynamic.estimate')})` });
+    const rows = [row('hintMetrics.cardFirst', wait), row('hintMetrics.hintFirst', now)];
+    return { title, reason, detail: '', comparison: { caption, rows, selected: use ? 1 : 0 } };
+  } else if (advice.finish) {
     const { submit, reveal, bounded } = advice.finish;
     detail = bounded ? t('hintMetrics.bounded') : t('hintMetrics.finish', {
       submit: finishPercent(submit), reveal: finishPercent(reveal)

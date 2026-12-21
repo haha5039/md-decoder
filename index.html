@@ -313,6 +313,11 @@
               <button id="calcRecBtn" class="btn-calc rec-calc-btn" data-i18n="main.calculate">최적의 카드 계산</button>
             </div>
             
+            <div id="searchProgress" hidden>
+              <label for="searchWork" id="searchStage" data-i18n="main.calculating">계산 중…</label>
+              <progress id="searchWork"></progress>
+              <button type="button" id="stopSearch" class="btn-secondary" data-i18n="main.stopSearch">계산 취소</button>
+            </div>
             <div id="strategyMsg" aria-live="polite" aria-atomic="true">
               <p class="strategy-summary">현재 단서를 기반으로 최적의 판단을 계산할 수 있습니다. [최적의 카드 계산]을 눌러 추천 카드를 확인하세요.</p>
             </div>
@@ -352,6 +357,7 @@
             <div class="form-group mt-4" style="margin-bottom: 1rem;">
               <span id="criteriaTitle" data-i18n="main.criteriaTitle" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem; display: block;">추천 비교 기준</span>
               <div class="toggle-group rec-criteria-group" id="recCriteriaGroup" role="group" aria-labelledby="criteriaTitle" style="margin-bottom: 0.5rem;">
+                <button type="button" class="btn-toggle" data-criteria="plan" data-i18n="criteria.plan" hidden>힌트와 도전 함께 비교</button>
                 <button class="btn-toggle active" data-criteria="entropy" data-i18n="criteria.entropy" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">기대 정보량 (Entropy)</button>
                 <button class="btn-toggle" data-criteria="minimax" data-i18n="criteria.minimax" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">최악 상황 최소화 (Minimax)</button>
                 <button class="btn-toggle" data-criteria="oneShot" data-i18n="criteria.oneShot" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">즉시 정답 확률</button>

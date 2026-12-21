@@ -1,4 +1,5 @@
 import { chooseCriteria, distinctScores, recommendHintUse, sortScores } from './solver.js';
+import { comparePlans } from './resource-planner.js';
 import { getAnswerKey, getGuessFeedback, getRevealedValue, getValidLevels, isFrameMatch, isLevelMatch } from './utils.js';
 
 export const RECOMMENDATION_LIMIT = 5;
@@ -13,7 +14,7 @@ export function visibleScores(scores) {
   }
   const list = [...unique.values()];
   const keep = new Set();
-  for (const metric of ['oneShot', 'twoShot', 'horizon', 'afterHint', 'entropy', 'expected', 'minimax']) {
+  for (const metric of ['oneShot', 'twoShot', 'horizon', 'plan', 'afterHint', 'entropy', 'expected', 'minimax']) {
     for (const item of distinctScores(list, metric).slice(0, RECOMMENDATION_LIMIT)) keep.add(item);
   }
   return [...keep].map(({ card, ...score }) => ({ ...score, cardId: card.id }));
@@ -43,6 +44,13 @@ export function nextAction(result, manualCriterion) {
     ? 'oneShot' : chooseCriteria({ ...result, candidateCount: total });
   const criterion = manualCriterion ?? automatic;
   const ranked = rankRecommendations(result, criterion, budget.available);
+  if (criterion === 'plan' && ranked.best?.plan) {
+    const { now } = result.planning;
+    const wait = ranked.best.plan;
+    const use = comparePlans(now, wait) < 0;
+    return { criterion, ranked, advice: { decision: use ? 'use' : 'save',
+      reason: use ? 'planNow' : 'planWait', plan: { wait, count: result.horizonDepth, ...result.planning } } };
+  }
   const advice = recommendHintUse({
     attempts: budget.total, problemsLeft: budget.problems, remainingHints, candidateCount: total,
     hint: hint ? { ...hint, timing: ranked.best?.hintTiming ?? null } : null, bestGuessExpectedRemaining

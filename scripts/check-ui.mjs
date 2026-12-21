@@ -113,6 +113,52 @@ try {
 
   // Draw the test cases from the current snapshot, without pinning totals or identities.
   const frames = Object.groupBy(cards, card => card.frameType);
+  // Derive this scenario from the live catalog. Both the expected count and
+  // the recommended card may change when the next batch of cards is added.
+  const links = frames.link;
+  if (links && new Set(links.map(getAnswerKey)).size > 1) {
+    await click('resetBtn');
+    await input('hintsLeft', 10);
+    await input('totalAttemptsLeft', 29);
+    await input('problemsLeft', 7);
+    await byId('directFrame').selectOption('link');
+    await click('applyDirectHintBtn');
+    const before = await stored();
+    // Cancel within the click task, so even a tiny test catalog cannot finish
+    // in the worker before cancellation.
+    await page.evaluate(() => {
+      document.getElementById('calcRecBtn').click();
+      document.getElementById('stopSearch').click();
+    });
+    assert.equal(await byId('searchProgress').isVisible(), false);
+    assert.equal(await byId('calcRecBtn').isEnabled(), true);
+    assert.deepEqual(await stored(), before);
+    await recommend();
+    const plan = page.locator('[data-criteria="plan"]');
+    const comparison = page.locator('.plan-comparison');
+    assert.equal(await plan.getAttribute('aria-pressed'), 'true');
+    assert.equal(await byId('searchProgress').isVisible(), false);
+    assert.equal(await comparison.locator('tbody tr').count(), 2);
+    assert.equal(await comparison.locator('tbody tr.recommended').count(), 1);
+    assert.match(await comparison.innerText(), /카드 먼저/);
+    const id = await page.locator('.record-recommendation').getAttribute('data-card-id');
+    assert.ok(links.some(c => String(c.id) === id) || await byId('scoutSection').isVisible());
+    await page.locator('[data-criteria="horizon"]').click();
+    assert.equal(await comparison.isVisible(), false);
+    await plan.focus();
+    await plan.press('Space');
+    assert.equal(await page.locator('.record-recommendation').getAttribute('data-card-id'), id);
+    await byId('localeSelect').selectOption('en');
+    await page.setViewportSize({ width: 320, height: 704 });
+    assert.match(await comparison.innerText(), /Win rate/);
+    assert.doesNotMatch(await read('strategyMsg'), /NaN|undefined|hintMetrics\.|hintReason\.|planColumn\./);
+    await fitsScreen();
+    await byId('localeSelect').selectOption('ko');
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.deepEqual(await stored(), before);
+    await click('resetBtn');
+    console.log('Mixed hint planning, cancellation, keyboard and compact comparison passed.');
+  }
   // One submission per challenge. Use a real multi-answer DEF group and
   // check the actual recommendation, persisted counts and worker refresh.
   const pool = Object.values(Object.groupBy(cards.filter(c => c.def >= 0 && c.def != null), c => c.def))

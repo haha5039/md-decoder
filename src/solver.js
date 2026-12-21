@@ -1,5 +1,6 @@
 import { STAT_KEYS, getValidLevels, getTargetRulesLevel, getAnswerKey, getRevealedValue, isFrameMatch } from './utils.js';
 import { planMoves } from './lookahead.js';
+import { planResources, comparePlans } from './resource-planner.js';
 import { evaluateHint, PLANNER_LIMIT } from './hint-planner.js';
 import { challengeBudget, createFinishPlanner, hintsForCertainty } from './campaign.js';
 
@@ -62,7 +63,7 @@ export function createSolver(cards) {
   const compareFinish = createFinishPlanner(cards);
 
   return function solve({ candidateIds, guessedIds = [], revealedStats = [], attempts = 2,
-    remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts }) {
+    remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts }, onProgress) {
     const started = performance.now();
     const ids = new Set(candidateIds);
     const used = new Set(guessedIds);
@@ -168,14 +169,13 @@ export function createSolver(cards) {
       });
     }
 
-    const context = { scores, targets, feedback, capacity: bucketCapacity, depth, total };
+    const context = { scores, targets, feedback, capacity: bucketCapacity, depth, total, onProgress };
     const planner = depth > 2 && scores.length ? planMoves(context) : null;
     const metric = depth === 1 ? 'oneShot' : depth === 2 ? 'twoShot' : 'horizon';
     const bestMove = sortScores(scores, metric)[0];
     const unknown = STAT_KEYS.filter(stat => !revealedStats.includes(stat));
-    const hint = evaluateHint({ ...context, planner, bestMove, remainingHints, unknown,
-      cost: getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft)
-    });
+    const price = getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft);
+    const hint = evaluateHint({ ...context, planner, bestMove, remainingHints, unknown, cost: price });
     if (hint) {
       hint.guessedCount = used.size;
       // A legacy partial frame/level may be marked as revealed without a
@@ -189,6 +189,18 @@ export function createSolver(cards) {
       }
     }
     const canPlanHint = depth === 2 && Boolean(hint?.timing) && bestMove.oneShotProb < 1;
+    // Preserve the exact last-attempt and single-hint/two-guess policies.
+    // A later hint costs more as the shared stock runs down. On the last
+    // problem unused hints have no value beyond breaking ties.
+    let planning = null;
+    const mixed = depth >= 3 || (depth === 2 && remainingHints >= 2);
+    const needed = hintsForCertainty(unknown.length, Math.min(budget.total, budget.problems));
+    if (mixed && remainingHints > 0 && remainingHints < needed && hint?.allPlayable
+      && !hint.incomplete.length && hint.currentOneShotProb < 1) {
+      const prices = unknown.slice(0, remainingHints).map((_, spent) => budget.problems === 1
+        ? 0 : getHintOpportunityCost(budget.total, remainingHints - spent, budget.problems));
+      planning = planResources(context, { budget, unknown, prices });
+    }
     // Optimize the final challenge for success with the available hint.
     // If resources are shared with other challenges, leave this comparison opt-in.
     const preferAfterHint = canPlanHint && problemsLeft === 1 &&
@@ -203,7 +215,7 @@ export function createSolver(cards) {
     }
     return {
       snipes, scouts, twoTurnExact: true, horizonDepth: depth, horizonExact: planner?.exact ?? true,
-      canPlanHint, preferAfterHint, budget, remainingHints,
+      canPlanHint, preferAfterHint, budget, remainingHints, planning,
       planningAttempts: depth, profileCount: targets.length, answerCount: weights.size, total, hint,
       bestGuessExpectedRemaining: Math.min(...scores.map(score => score.expectedRemaining)),
       durationMs: performance.now() - started
@@ -214,7 +226,8 @@ export function createSolver(cards) {
 export function sortScores(list, criteria) {
   return [...list].sort((a, b) => {
     let difference = 0;
-    if (criteria === 'oneShot') difference = b.oneShotProb - a.oneShotProb;
+    if (criteria === 'plan') difference = comparePlans(a.plan, b.plan);
+    else if (criteria === 'oneShot') difference = b.oneShotProb - a.oneShotProb;
     else if (criteria === 'twoShot') difference = (b.twoShotProb ?? -1) - (a.twoShotProb ?? -1);
     else if (criteria === 'afterHint') {
       difference = (b.hintTiming?.waitProb ?? -1) - (a.hintTiming?.waitProb ?? -1);
@@ -231,9 +244,10 @@ export function sortScores(list, criteria) {
   });
 }
 
-export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candidateCount, preferAfterHint = false, budget, problemsLeft }) {
+export function chooseCriteria({ attempts, twoTurnExact, horizonDepth = 2, candidateCount, preferAfterHint = false, budget, problemsLeft, planning }) {
   attempts = budget?.available ?? allocateAttempts(attempts, problemsLeft);
   if (attempts <= 1) return 'oneShot';
+  if (planning) return 'plan';
   if (attempts === 2 && preferAfterHint) return 'afterHint';
   if (attempts >= 3 && horizonDepth >= 3) return 'horizon';
   if (attempts === 2 && twoTurnExact) return 'twoShot';
@@ -347,6 +361,7 @@ export function distinctScores(list, criteria) {
   const seen = new Set();
   return sortScores(list, criteria).filter(score => {
     if (criteria === 'horizon' && score.horizonProb == null) return false;
+    if (criteria === 'plan' && !score.plan) return false;
     if (criteria === 'afterHint' && !score.hintTiming) return false;
     const key = score.profileKey ?? score.card.id;
     if (seen.has(key)) return false;
