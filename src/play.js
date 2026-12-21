@@ -233,6 +233,11 @@ function updateCandidates() {
     ? [{ type: 'direct', stat: row.key, isCorrect: true, value: getRevealedValue(targetCard, row.key) }]
     : hintsFromFeedback(row.card, row, String(index)));
   candidates = filterCandidatesByHints(allCards, gameHints);
+  // An exact search for a just-eliminated card should not leave an empty
+  // grid. Keep the user's search if it still matches any remaining card.
+  if (candidateSearch.value && candidateGrid.childElementCount && !searchCards(candidates, candidateSearch.value, 1).length) {
+    candidateSearch.value = '';
+  }
   candidateLimit = PAGE_SIZE;
   renderCandidates();
 }
@@ -282,7 +287,16 @@ function renderCandidates(append = false) {
     
     candidateGrid.appendChild(cardEl);
   });
-  if (append) candidateGrid.children[start]?.focus();
+  if (append) {
+    const firstAdded = candidateGrid.children[start];
+    if (firstAdded) {
+      firstAdded.focus({ preventScroll: true });
+      // Align the new row inside the list before moving the outer page.
+      const padding = parseFloat(getComputedStyle(candidateGrid).paddingTop);
+      candidateGrid.scrollTop += firstAdded.getBoundingClientRect().top - candidateGrid.getBoundingClientRect().top - padding;
+      firstAdded.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
 }
 
 function getEquivalentCards(target) {

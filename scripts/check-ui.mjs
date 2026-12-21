@@ -21,7 +21,9 @@ try {
     server = await preview({ preview: { host: '127.0.0.1', port: 0, strictPort: true, open: false } });
     base = `http://127.0.0.1:${server.httpServer.address().port}${server.config.base}`;
   }
-  const page = await browser.newPage({ locale: 'ko-KR', viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+  const page = await browser.newPage({
+    locale: 'ko-KR', viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: 'reduce'
+  });
   page.setDefaultTimeout(15000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -152,23 +154,75 @@ try {
   }, [cards.indexOf(target), cards.length]);
   const grid = page.locator('#candidateGrid button');
   const firstCount = await grid.count();
+  // A narrow desktop viewport alone misses the coarse-pointer button styles.
+  // Check the actual artwork and stat bounds, not just the document width.
+  const checkGrid = async () => {
+    const layout = await byId('candidateGrid').evaluate(async container => {
+      await document.fonts.ready;
+      const cards = [...container.querySelectorAll('button')];
+      const outside = cards.filter(card => {
+        const box = card.getBoundingClientRect();
+        return [...card.querySelectorAll('img, .candidate-name, .candidate-stats, [data-stat]')].some(item => {
+          const rect = item.getBoundingClientRect();
+          return rect.height <= 0 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1
+            || rect.left < box.left - 1 || rect.right > box.right + 1;
+        });
+      });
+      return {
+        outside: outside.length,
+        horizontalOverflow: container.scrollWidth > container.clientWidth + 1,
+        fitsOneRow: cards[0].getBoundingClientRect().height <= container.clientHeight + 1
+      };
+    });
+    assert.deepEqual(layout, { outside: 0, horizontalOverflow: false, fitsOneRow: true });
+  };
+  assert.ok(firstCount > 0);
+  await checkGrid();
+  await page.setViewportSize({ width: 320, height: 640 });
+  await checkGrid();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const first = grid.first();
+  const firstName = await first.locator('.candidate-name').textContent();
+  await first.locator('.candidate-stats-atkdef').tap();
+  assert.equal(await page.locator('#confirmMsg strong').textContent(), firstName);
+  await click('cancelConfirmBtn');
   if (await byId('playShowMore').isVisible()) {
     await click('playShowMore');
     assert.ok(await grid.count() > firstCount);
+    await checkGrid();
+    const added = grid.nth(firstCount);
+    assert.ok(await added.evaluate(card => {
+      const rect = card.getBoundingClientRect();
+      const gridRect = card.parentElement.getBoundingClientRect();
+      return rect.top >= Math.max(0, gridRect.top) - 1 && rect.bottom <= Math.min(innerHeight, gridRect.bottom) + 1;
+    }), 'The first added card should be fully visible');
+    await added.locator('img').tap();
+    assert.equal(await page.locator('#confirmMsg strong').textContent(), await added.locator('.candidate-name').textContent());
+    await click('cancelConfirmBtn');
+    assert.equal(await read('attemptCount'), '0');
   }
+  await page.setViewportSize({ width: 1100, height: 768 });
+  await checkGrid();
+  await page.setViewportSize({ width: 390, height: 844 });
+  console.log('Touch grid layout, pagination and card hit testing passed.');
   await byId('playCandidateSearch').fill(target.name);
   const candidate = page.locator(`#candidateGrid [data-card-id="${target.id}"]`);
   await candidate.click();
   await click('cancelConfirmBtn');
   assert.ok(await candidate.evaluate(node => node === document.activeElement));
   if (near) {
+    await byId('playCandidateSearch').fill(near.name);
+    assert.ok(await grid.count() > 0);
     await byId('guessInput').fill(near.name);
     await click('guess-card-' + near.id);
     await click('okConfirmBtn');
     assert.equal(await read('attemptCount'), '1');
     assert.equal(await byId('victoryModal').isVisible(), false);
     assert.ok(await byId('playNotice').isVisible());
+    assert.ok(await grid.count() > 0, 'A stale filter must not hide the remaining answers');
+    await byId('playCandidateSearch').fill(target.name);
     await byId('localeSelect').selectOption('en');
+    assert.equal(await byId('playCandidateSearch').inputValue(), target.name);
     assert.equal(await read('attemptCount'), '1');
   }
   await candidate.click();
