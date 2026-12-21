@@ -18,7 +18,7 @@ export function simulateScenario(cards, solve, { target, initialStat }, criteria
     if (!candidates.some(card => card.id === target.id)) {
       return { success: false, eliminated: true, attempts: attempt - 1, durationMs };
     }
-    const result = solve({ candidateIds: candidates.map(card => card.id), guessedIds: used,
+    const result = solve({ candidateIds: candidates.map(card => card.id), guessedIds: used, remainingHints: 0,
       attempts: limit - attempt + 1,
       revealedStats: [...new Set(hints.filter(hint => hint.isCorrect).map(hint => hint.stat))] });
     durationMs += result.durationMs;

@@ -334,7 +334,7 @@
               </div>
               <details id="nextMove">
                 <summary id="nextMoveTitle" data-i18n="main.nextMove">다음 한 수 미리보기</summary>
-                <p class="resource-note" data-i18n="main.nextMoveNote">이번에 정답을 맞히지 못했을 때 가능한 판정별로 다음 한 번의 정답 확률을 표시합니다.</p>
+                <p id="nextMoveNote" class="resource-note" data-i18n="main.nextMoveNote">이번에 정답을 맞히지 못했을 때 가능한 판정별로 다음 한 번의 정답 확률을 표시합니다.</p>
                 <div class="follow-ups" tabindex="0" role="region" aria-labelledby="nextMoveTitle">
                   <table>
                     <caption class="sr-only" data-i18n="main.nextMove">다음 한 수 미리보기</caption>
@@ -358,6 +358,7 @@
                 <button class="btn-toggle" data-criteria="twoShot" data-i18n="criteria.twoShot" disabled style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">2회 내 성공 확률</button>
                 <button class="btn-toggle" data-criteria="horizon" data-i18n="criteria.horizon" disabled>3~4회 내 성공 확률</button>
                 <button class="btn-toggle" data-criteria="expected" data-i18n="criteria.expected" style="font-size: 0.75rem; padding: 0.5rem 0.25rem;">평균 잔여 최소 (Average)</button>
+                <button class="btn-toggle" data-criteria="afterHint" data-i18n="criteria.afterHint" hidden>판정 후 힌트 1회 · 2회 내 성공</button>
               </div>
               <p id="autoCriteriaReason" class="resource-note" aria-live="polite"></p>
               <div id="criteriaDesc" style="font-size: 0.8rem; color: var(--text-muted); background: rgba(0,0,0,0.25); padding: 0.5rem 0.75rem; border-radius: 6px; border-left: 3px solid var(--accent-blue); line-height: 1.4;">

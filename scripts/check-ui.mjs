@@ -131,6 +131,25 @@ try {
       assert.ok(recommended);
       const failed = pendulum.filter(target => !getGuessFeedback(recommended, target).won);
       assert.equal(remaining.reduce((sum, value) => sum + Number(value), 0), failed.length);
+      const afterHint = page.locator('[data-criteria="afterHint"]');
+      await afterHint.click();
+      assert.equal(await afterHint.getAttribute('aria-pressed'), 'true');
+      assert.match(await read('strategyMsg'), /힌트 포함 2회/);
+      assert.ok(await page.locator('#followUps .hint-choice').count() > 0);
+      await byId('localeSelect').selectOption('en');
+      assert.match(await read('strategyMsg'), /within 2 with a hint/);
+      await fitsScreen();
+      await byId('localeSelect').selectOption('ko');
+      await input('hintsLeft', 0);
+      await page.locator('[data-criteria="twoShot"][aria-pressed="true"]:enabled').waitFor();
+      assert.equal(await afterHint.isVisible(), false);
+      assert.equal(await page.locator('#followUps .hint-choice').count(), 0);
+      await input('totalAttemptsLeft', 4);
+      await page.locator('[data-criteria="horizon"][aria-pressed="true"]:enabled').waitFor();
+      assert.match(await read('strategyMsg'), /4회 내/);
+      assert.doesNotMatch(await read('strategyMsg'), /undefined|NaN|dynamic\./);
+      assert.match(await read('moveSummary'), /평균 .*회/);
+      console.log('Conditional hint comparison, locale and four-guess planning passed.');
     }
     await fitsScreen();
     console.log('Frame completion, bonus, worker reuse, final attempt and comparisons passed.');

@@ -1060,6 +1060,8 @@ a {
   .applied-hints-scroll { max-height: none; overflow-y: visible; }
 }
 .rec-criteria-group .btn-toggle { min-height: 46px; font-size: 0.85rem !important; padding: 0.6rem 0.4rem !important; line-height: 1.35; }
+.rec-criteria-group [data-criteria="afterHint"] { grid-column: 1 / -1; }
+.follow-ups .hint-choice { display: block; font-weight: 600; margin-top: 0.25rem; }
 .known-stats { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 0.5rem; margin-bottom: 1.1rem; }
 .known-stat { background: var(--soft-bg); padding: 0.5rem 0.65rem; border-radius: 8px; border: 1px solid var(--panel-border); min-width: 0; }
 .known-stat span { display: block; color: var(--text-muted); font-size: 0.78rem; }

@@ -81,7 +81,7 @@ test('the breakdown handles cross-level and Pendulum matches separately from exa
   assert.equal(chances[0].expectedRemaining, 2);
 });
 
-test('two-turn counts remain exact outside the bit planner with duplicates, blocked IDs and different public values', () => {
+test('two-turn counts stay exact on larger pools with duplicates, blocked IDs and different public values', () => {
   const tzolkin = ruleCards.find(card => card.id === 1686814);
   const cards = [tzolkin, ...Array.from({ length: PLANNER_LIMIT + 2 }, (_, i) =>
     makeCard(i + 1, { atk: 100 + i, frameType: i % 2 ? 'synchro' : 'effect_pendulum' })),
@@ -92,7 +92,9 @@ test('two-turn counts remain exact outside the bit planner with duplicates, bloc
   const result = createSolver(cards)({ candidateIds: cards.map(c => c.id), guessedIds: [...used], attempts: 2 });
   assert.ok(result.profileCount > PLANNER_LIMIT);
   assert.equal(result.twoTurnExact, true);
-  assert.equal(result.hint.evaluationDepth, 1);
+  assert.equal(result.hint.evaluationDepth, 2);
+  assert.equal(result.hint.exact, true);
+  assert.ok(result.hint.expectedSolveProb >= result.hint.currentSolveProb);
   const possible = new Set(available.map(getAnswerKey));
   for (const score of [...result.snipes, ...result.scouts]) {
     const branches = new Map();

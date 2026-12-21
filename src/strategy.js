@@ -1,5 +1,23 @@
 import { distinctScores, sortScores } from './solver.js';
-import { getAnswerKey, getGuessFeedback, getValidLevels, isFrameMatch, isLevelMatch } from './utils.js';
+import { getAnswerKey, getGuessFeedback, getRevealedValue, getValidLevels, isFrameMatch, isLevelMatch } from './utils.js';
+
+export const RECOMMENDATION_LIMIT = 5;
+
+// Keep every item the two responsive lists can show for any comparison. The
+// worker need not copy thousands of scores back to the UI on each request.
+export function visibleScores(scores) {
+  const unique = new Map();
+  for (const item of scores) {
+    const previous = unique.get(item.profileKey);
+    if (!previous || item.card.id < previous.card.id) unique.set(item.profileKey, item);
+  }
+  const list = [...unique.values()];
+  const keep = new Set();
+  for (const metric of ['oneShot', 'twoShot', 'horizon', 'afterHint', 'entropy', 'expected', 'minimax']) {
+    for (const item of distinctScores(list, metric).slice(0, RECOMMENDATION_LIMIT)) keep.add(item);
+  }
+  return [...keep].map(({ card, ...score }) => ({ ...score, cardId: card.id }));
+}
 
 // The banner and the two lists share the same eligible cards. In particular,
 // changing a comparison metric cannot recommend a scout on the final attempt.
@@ -36,7 +54,7 @@ export function matchChances(guess, candidates, outcomes) {
 
 // Materialize the branches for ONE selected move on demand. The scoring loop
 // needs only totals, not a table of named follow-ups for every possible move.
-export function previewFollowUps(guess, candidates, available = candidates) {
+export function previewFollowUps(guess, candidates, available = candidates, unknown = []) {
   const playable = new Map();
   const usable = new Set();
   for (const card of available) {
@@ -56,7 +74,7 @@ export function previewFollowUps(guess, candidates, available = candidates) {
     branch.count++;
     const answer = getAnswerKey(target);
     if (!playable.has(answer)) continue;
-    const group = branch.counts.get(answer) ?? { count: 0, pick: null };
+    const group = branch.counts.get(answer) ?? { count: 0, pick: null, target };
     group.count++;
     // Prefer a card in this particular branch (different printed levels can
     // share an answer); an equivalent outside card is a valid fallback.
@@ -68,6 +86,20 @@ export function previewFollowUps(guess, candidates, available = candidates) {
       branch.wins = group.count;
     }
   }
-  return [...branches.values()].map(({ counts, ...branch }) => branch)
-    .sort((a, b) => b.count - a.count || b.wins - a.wins);
+  return [...branches.values()].map(({ counts, ...branch }) => {
+    const remaining = unknown.filter(stat => !branch.matches[stat]);
+    if (remaining.length) {
+      let solved = 0;
+      for (const stat of remaining) {
+        const largest = new Map();
+        for (const { target, count } of counts.values()) {
+          const value = getRevealedValue(target, stat);
+          largest.set(value, Math.max(largest.get(value) ?? 0, count));
+        }
+        for (const count of largest.values()) solved += count;
+      }
+      if (solved > branch.wins * remaining.length) branch.withHint = solved / (remaining.length * branch.count);
+    }
+    return branch;
+  }).sort((a, b) => b.count - a.count || b.wins - a.wins);
 }

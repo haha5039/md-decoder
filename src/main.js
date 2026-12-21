@@ -6,7 +6,7 @@ import { initializeTheme } from './theme.js';
 import './card-images.js';
 import { bindCardSearch, searchCards } from './card-search.js';
 
-import { rankRecommendations, matchChances, previewFollowUps } from './strategy.js';
+import { rankRecommendations, matchChances, previewFollowUps, RECOMMENDATION_LIMIT } from './strategy.js';
 import { allocateAttempts, chooseCriteria, recommendHintUse } from './solver.js';
 import { renderDataStatus } from './data-status.js';
 import { formatHintAdvice } from './hint-advice.js';
@@ -626,6 +626,8 @@ if (undoHintBtn) {
 }
 
 function updateCriteriaUI(attempts) {
+  const afterHint = recCriteriaGroup.querySelector('[data-criteria="afterHint"]');
+  afterHint.hidden = !calculatedResults?.canPlanHint;
   const two = recCriteriaGroup.querySelector('[data-criteria="twoShot"]');
   two.disabled = attempts < 2 || !calculatedResults?.twoTurnExact;
   two.title = attempts < 2 ? t('dynamic.needTwoAttempts') : two.disabled ? t('dynamic.criteriaPending') : '';
@@ -647,7 +649,7 @@ function getRecommendationLimit(container) {
   // when fewer recommendations exist, so individual cards retain their width.
   const columns = getComputedStyle(container).gridTemplateColumns;
   if (!columns || columns === 'none') return 1;
-  return Math.max(1, Math.min(5, columns.split(/\s+/).filter(Boolean).length));
+  return Math.max(1, Math.min(RECOMMENDATION_LIMIT, columns.split(/\s+/).filter(Boolean).length));
 }
 
 function renderRecommendationList(list, container) {
@@ -666,10 +668,15 @@ function renderRecommendationList(list, container) {
     const twoShotText = item.twoShotProb === null ? '' : `${t('dynamic.twoWin')}: ${(item.twoShotProb * 100).toFixed(2)}%`;
     const horizonText = item.horizonProb == null ? t('dynamic.notEvaluated')
       : `${t('dynamic.horizonWin', { count: calculatedResults.horizonDepth })}: ${(item.horizonProb * 100).toFixed(2)}%${calculatedResults.horizonExact ? '' : ` (${t('dynamic.estimate')})`}`;
+    const hintText = item.hintTiming && t('dynamic.afterHintWin', {
+      chance: (100 * item.hintTiming.waitProb).toFixed(2) + '%',
+      estimate: item.hintTiming.exact ? '' : ` (${t('dynamic.estimate')})`
+    });
     const primaryText = activeCriteria === 'entropy' ? entropyText
       : activeCriteria === 'minimax' ? minimaxText
         : activeCriteria === 'oneShot' ? oneShotText
-          : activeCriteria === 'twoShot' ? twoShotText : activeCriteria === 'horizon' ? horizonText : expectedText;
+          : activeCriteria === 'twoShot' ? twoShotText : activeCriteria === 'afterHint' ? hintText
+            : activeCriteria === 'horizon' ? horizonText : expectedText;
     const secondaryText = activeCriteria === 'oneShot'
       ? expectedText
       : item.oneShotProb > 0 ? oneShotText : '';
@@ -711,6 +718,13 @@ function renderMoveDetails() {
     total: candidates.length, wins: best.winningCount, outcomes: best.outcomeCount,
     mean: best.expectedRemaining.toFixed(1), worst: best.minimax
   }) + ' ' + t('main.moveSummaryNote');
+  if (activeCriteria === 'horizon') {
+    document.getElementById('moveSummary').textContent += ' ' + t('main.expectedAttempts', {
+      count: calculatedResults.horizonDepth, attempts: best.horizonExpectedAttempts.toFixed(2)
+    });
+  }
+  document.getElementById('nextMoveNote').textContent = t(activeCriteria === 'afterHint'
+    ? 'main.afterHintNote' : 'main.nextMoveNote');
   const rows = matchChances(best.card, candidates, calculatedResults.hint?.outcomes || []);
   document.getElementById('moveTable').hidden = !rows.length;
   document.getElementById('matchChances').innerHTML = rows.map(({ stat, chance, expectedRemaining }) => `
@@ -723,15 +737,18 @@ function renderMoveDetails() {
 function renderFollowUps() {
   if (!nextMove.open || nextMove.hidden || !moveDetails.open) return;
   const submitted = new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId));
-  const branches = previewFollowUps(ranked.best.card, candidates, allCards.filter(card => !submitted.has(card.id)));
+  const unknown = activeCriteria === 'afterHint' ? calculatedResults.hint.outcomes.map(option => option.stat) : [];
+  const branches = previewFollowUps(ranked.best.card, candidates, allCards.filter(card => !submitted.has(card.id)), unknown);
   const list = document.getElementById('followUps');
-  list.innerHTML = branches.map(({ matches, revealed, card, count, wins }) => {
+  list.innerHTML = branches.map(({ matches, revealed, card, count, wins, withHint }) => {
     const hits = ['frameType', 'attribute', 'level', 'race', 'atk', 'def'].filter(stat => matches[stat])
       .map(stat => ['frameType', 'level'].includes(stat)
         ? `${getStatName(stat)} ${getTranslatedValue(stat, revealed[stat])}` : getStatName(stat));
     const pick = card ? localizeCardName(card) : t('main.nextUnavailable');
+    const advice = withHint ? t('main.hintBranch', { chance: (100 * withHint).toFixed(2) + '%' }) : t('main.keepHint');
     return `<tr><th scope="row">${escapeHTML(hits.join(' · ') || t('main.allWrong'))}</th>
-      <td>${count}</td><td>${escapeHTML(pick)} <strong>${(100 * wins / count).toFixed(2)}%</strong></td></tr>`;
+      <td>${count}</td><td>${escapeHTML(pick)} <strong>${(100 * wins / count).toFixed(2)}%</strong>
+        ${unknown.length ? `<span class="hint-choice">${escapeHTML(advice)}</span>` : ''}</td></tr>`;
   }).join('');
   list.closest('.follow-ups').scrollTop = 0;
 }
@@ -860,10 +877,12 @@ function updateHintStrategy(autoSelect = false) {
   const problems = budget(problemsLeft.value, 1);
   const guaranteed = calculatedResults?.snipes.some(score => score.oneShotProb === 1);
   const unavailable = (activeCriteria === 'twoShot' && (attempts < 2 || !calculatedResults?.twoTurnExact))
+    || (activeCriteria === 'afterHint' && !calculatedResults?.canPlanHint)
     || (activeCriteria === 'horizon' && !(calculatedResults?.horizonDepth >= 3));
   if ((autoSelect && !manualCriteria) || unavailable) {
     activeCriteria = guaranteed ? 'oneShot' : chooseCriteria({ attempts, twoTurnExact: calculatedResults?.twoTurnExact,
-      horizonDepth: calculatedResults?.horizonDepth, candidateCount: candidates.length });
+      horizonDepth: calculatedResults?.horizonDepth, candidateCount: candidates.length,
+      preferAfterHint: calculatedResults?.preferAfterHint });
     manualCriteria = false;
   }
   updateCriteriaUI(attempts);
@@ -890,7 +909,8 @@ function updateHintStrategy(autoSelect = false) {
     const best = ranked.best;
     const summaryKey = guaranteed ? 'dynamic.guaranteed'
       : ranked.final ? 'dynamic.bestOneShotCompact'
-        : activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : 'dynamic.bestCompact';
+        : activeCriteria === 'afterHint' ? 'dynamic.bestAfterHint'
+          : activeCriteria === 'horizon' ? 'dynamic.bestHorizonCompact' : 'dynamic.bestCompact';
     if (!best) messages.push(t('dynamic.noOptions'));
     else {
       messages.push(t(summaryKey, {
@@ -898,8 +918,9 @@ function updateHintStrategy(autoSelect = false) {
         oneShot: `${(best.oneShotProb * 100).toFixed(2)}%`,
         twoShot: `${(best.twoShotProb * 100).toFixed(2)}%`,
         count: calculatedResults.horizonDepth,
-        probability: `${((best.horizonProb ?? 0) * 100).toFixed(2)}%`,
-        estimate: calculatedResults.horizonExact ? '' : ` (${t('dynamic.estimate')})`
+        probability: `${((activeCriteria === 'afterHint' ? best.hintTiming.waitProb : best.horizonProb ?? 0) * 100).toFixed(2)}%`,
+        estimate: (activeCriteria === 'afterHint' ? best.hintTiming.exact : calculatedResults.horizonExact)
+          ? '' : ` (${t('dynamic.estimate')})`
       }));
       if (!candidates.includes(best.card)) messages.push(t('main.filterOff'));
     }
@@ -916,6 +937,10 @@ function updateHintStrategy(autoSelect = false) {
     });
     if (calculatedResults.hint && remainingHints && !guaranteed) {
       const notice = formatHintAdvice(hintAdvice, calculatedResults.hint);
+      if (best && hintAdvice.decision === 'use') {
+        messages[0] = t('main.saveFallback') + ' ' + messages[0];
+      }
+      if (hintAdvice.decision === 'use') notice.reason += ' ' + t('main.recalculateHint');
       hintAdviceHTML = `<aside class="hint-advice" data-decision="${hintAdvice.decision}">
         <strong>${escapeHTML(notice.title)}</strong>
         <p>${escapeHTML(notice.reason)}</p>
