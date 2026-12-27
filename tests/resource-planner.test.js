@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSolver, distinctScores, getHintOpportunityCost } from '../src/solver.js';
 import { nextAction, visibleScores } from '../src/strategy.js';
+import { comparePlans } from '../src/resource-planner.js';
 import { getGuessFeedback, getRevealedValue, STAT_KEYS } from '../src/utils.js';
 import { makeCard, ruleCards } from './fixtures/cards.js';
 
@@ -76,7 +77,9 @@ test('mixed actions agree with a separate tree including constant hidden DEF, sc
   for (const [targets, attempts, remainingHints, revealedStats, problemsLeft = 1] of [
     [links, 2, 2, ['frameType']], [links, 3, 1, ['frameType']], [links, 4, 2, ['frameType']],
     [links, 12, 2, ['frameType'], 3], [links, 6, 3, ['frameType'], 4],
-    [links, 29, 10, ['frameType'], 7], [exceptions, 3, 1, []]
+    [links, 29, 10, ['frameType'], 7], [exceptions, 3, 1, []],
+    [links, 5, 3, ['frameType'], 4], [exceptions, 2, 3, []],
+    [exceptions.filter(c => c.level === 12 || c.id === 1686814), 3, 2, ['level']]
   ]) {
     const cards = [...targets, makeCard(91, { level: 2, race: 'Cyberse', atk: 1400 })];
     const request = { candidateIds: ids(targets), attempts, remainingHints, problemsLeft, revealedStats };
@@ -158,32 +161,109 @@ test('preserve exact endgames, partial observations and the manual hint-free com
   assert.equal(nextAction(partial).advice.reason, 'incomplete');
 });
 
-test('bounded plans retain every target, preserve rankings through worker compaction and exclude prior submissions', () => {
-  const cards = Array.from({ length: 73 }, (_, i) =>
-    makeCard(i + 1, { ...deck[i % deck.length], id: i + 200, atk: 100 * (i % 13) }));
-  const byId = new Map(cards.map(c => [c.id, c]));
-  const input = { ...request, candidateIds: ids(cards.slice(2)), guessedIds: ids(cards.slice(0, 2)),
-    attempts: 8, remainingHints: 4, problemsLeft: 3 };
-  const result = createSolver(cards)(input);
-  assert.equal(result.planning.exact, false);
-  const compact = list => visibleScores(list).map(s => ({ ...s, card: byId.get(s.cardId) }));
-  const variants = [
-    { ...result, snipes: compact(result.snipes), scouts: compact(result.scouts) },
-    createSolver([...cards].reverse())({ ...input, candidateIds: [...input.candidateIds].reverse() })
-  ];
-  const signature = source => {
-    const { ranked, advice } = nextAction(source);
-    return [ranked.best.card.id, ...ranked.snipes.slice(0, 5).map(x => x.card.id), advice.decision, ranked.best.plan];
-  };
-  for (const v of variants) assert.deepEqual(signature(v), signature(result));
-  assert.equal(result.total, input.candidateIds.length);
+test('two guesses with several hints keep all actions and match the independent decision tree', () => {
+  const targets = [...deck, ...links.map(c => ({ ...c, id: c.id + deck.length }))];
+  const cards = [...targets, makeCard(91, { atk: 100, race: 'Machine' }), makeCard(92)];
+  const input = { candidateIds: ids(targets), attempts: 2, remainingHints: 2, problemsLeft: 1,
+    revealedStats: ['frameType'], guessedIds: [92] };
+  const progress = new Map();
+  const result = createSolver(cards)(input, (stage, done, total) => {
+    assert.ok(done >= 0 && done < total);
+    assert.ok(done > (progress.get(stage) ?? -1));
+    progress.set(stage, done);
+  });
+  assert.ok(progress.has('singleHint') && progress.has('plans'));
+  assert.ok(result.planning.exact);
+  const allowed = cards.filter(c => c.id !== 92);
+  const check = reference(allowed, targets, input);
   const all = [...result.snipes, ...result.scouts];
-  assert.ok(all.some(s => !s.plan));
-  for (const score of distinctScores(all, 'plan')) {
-    assert.ok(!input.guessedIds.includes(score.card.id));
-    const { attempts, prob, hints } = score.plan;
-    assert.ok(attempts >= 1 && attempts <= result.horizonDepth + 1e-9);
-    assert.ok(prob >= score.oneShotProb - 1e-9 && prob <= 1 + 1e-9);
-    assert.ok(hints >= 0 && hints <= result.planning.limit + 1e-9);
+  assert.deepEqual(new Set(all.map(s => s.card.id)), new Set(ids(allowed)));
+  for (const [score, move] of [[result.planning.now, 'hint'], ...all.map(s => [s.plan, s.card])]) {
+    const expected = check(move);
+    close(score.prob, expected.wins / targets.length);
+    close(score.attempts, expected.tries / targets.length);
+    close(score.hints, expected.paid / targets.length);
   }
+});
+
+for (const [count, period, allFirstMoves] of [[73, 13, true], [325, 325, false]]) {
+  test(`Bounded plans over ${count} cards retain every target, preserve worker rankings and exclude prior submissions`, () => {
+    const cards = Array.from({ length: count }, (_, i) =>
+      makeCard(i + 1, { ...deck[i % deck.length], id: i + 200, atk: 100 * (i % period) }));
+    const byId = new Map(cards.map(c => [c.id, c]));
+    const input = { ...request, candidateIds: ids(cards.slice(2, 190)), guessedIds: ids(cards.slice(0, 2)),
+      attempts: 8, remainingHints: 4, problemsLeft: 3 };
+    const progress = new Set();
+    const result = createSolver(cards)(input, stage => progress.add(stage));
+    assert.ok(progress.has('draw'));
+    assert.equal(result.planning.exact, false);
+    const compact = list => visibleScores(list).map(s => ({ ...s, card: byId.get(s.cardId) }));
+    const variants = [
+      { ...result, snipes: compact(result.snipes), scouts: compact(result.scouts) },
+      createSolver([...cards].reverse())({ ...input, candidateIds: [...input.candidateIds].reverse() })
+    ];
+    const signature = source => {
+      const { ranked, advice } = nextAction(source);
+      return [ranked.best.card.id, ...ranked.snipes.slice(0, 5).map(x => x.card.id), advice.decision, ranked.best.plan];
+    };
+    for (const v of variants) assert.deepEqual(signature(v), signature(result));
+    assert.equal(result.total, input.candidateIds.length);
+    const all = [...result.snipes, ...result.scouts];
+    assert.equal(all.every(s => s.plan), allFirstMoves);
+    assert.equal(result.searchCounts.plan, distinctScores(all, 'plan').length);
+    assert.ok(result.searchCounts.plan > 0);
+    assert.equal(result.searchCounts.total, distinctScores(all, 'entropy').length);
+    for (const score of distinctScores(all, 'plan')) {
+      assert.ok(!input.guessedIds.includes(score.card.id));
+      const { attempts, prob, hints } = score.plan;
+      assert.ok(attempts >= 1 && attempts <= result.horizonDepth + 1e-9);
+      assert.ok(prob >= score.oneShotProb - 1e-9 && prob <= 1 + 1e-9);
+      assert.ok(hints >= 0 && hints <= result.planning.limit + 1e-9);
+    }
+  });
+}
+
+test('expanding the opening search includes scouts and keeps bounded replies labeled as estimates', () => {
+  const cards = Array.from({ length: 210 }, (_, i) => makeCard(i + 1, {
+    frameType: 'link', attribute: ['LIGHT', 'DARK', 'WATER'][i % 3],
+    race: ['Machine', 'Fiend', 'Cyberse', 'Beast'][i % 4], level: i % 5 + 1, atk: 100 * (i % 35), def: null
+  }));
+  const solve = createSolver(cards);
+  const input = { attempts: 4, remainingHints: 2, candidateIds: ids(cards.slice(0, 165)), revealedStats: ['frameType'] };
+  const normal = solve(input);
+  const expanded = solve({ ...input, expandOpenings: { plan: true, horizon: true } });
+  assert.ok(normal.searchCounts.plan < normal.searchCounts.total);
+  assert.ok(normal.searchCounts.horizon < normal.searchCounts.total);
+  assert.equal(expanded.searchCounts.plan, expanded.searchCounts.total);
+  assert.equal(expanded.searchCounts.horizon, expanded.searchCounts.total);
+  assert.equal(expanded.planning.exact, false);
+  assert.equal(expanded.horizonExact, false);
+  assert.ok(expanded.scouts.length);
+  for (const score of [...expanded.snipes, ...expanded.scouts]) {
+    assert.ok(score.plan.prob >= score.horizonProb - 1e-9);
+  }
+  assert.ok(comparePlans(nextAction(expanded).ranked.best.plan, nextAction(normal).ranked.best.plan) <= 0);
+});
+
+test('only defer a marginal extra hint with a full horizon per problem and an estimated comparison', () => {
+  const wait = { cost: 3, prob: 0.98, hints: 0.5, attempts: 2.5, urgent: false };
+  const now = { cost: 2.96, prob: 0.985, hints: 1, attempts: 1.96, urgent: false };
+  function choose({ attempts = 12, problems = 3, exact = false, guessedCount = 0, hint = {}, guess = {} } = {}) {
+    const result = {
+      budget: { total: attempts, problems, available: attempts - problems + 1 },
+      remainingHints: 2, horizonDepth: 4, total: 3, hint: { guessedCount },
+      snipes: [{ card: deck[0], oneShotProb: 1 / 3, plan: { ...wait, ...guess } }],
+      scouts: [], planning: { exact, now: { ...now, ...hint } }
+    };
+    return nextAction(result).advice.decision;
+  }
+  assert.equal(choose(), 'save');
+  assert.equal(choose({ guessedCount: 1 }), 'use');
+  assert.equal(choose({ attempts: 11 }), 'use');
+  assert.equal(choose({ exact: true }), 'use');
+  assert.equal(choose({ problems: 1 }), 'use');
+  assert.equal(choose({ attempts: 6, guess: { urgent: true }, hint: { urgent: true } }), 'use');
+  assert.equal(choose({ hint: { prob: 1 } }), 'use');
+  assert.equal(choose({ hint: { cost: 2.93 } }), 'use');
+  assert.equal(choose({ guess: { hints: 1.5 } }), 'use');
 });

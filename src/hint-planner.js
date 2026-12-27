@@ -1,5 +1,4 @@
 import { getRevealedValue, STAT_KEYS } from './utils.js';
-import { replyPool } from './lookahead.js';
 
 export const PLANNER_LIMIT = 60;
 
@@ -19,14 +18,16 @@ function timing(now, wait, total, count, exact, cost) {
 // For each guess, group targets by (judgment, hint property, revealed value).
 // The largest playable answer in that cell wins on the last attempt. Summing
 // along each axis compares hint-first and judgment-first in the SAME pass.
-function planTwo({ scores, targets, feedback, capacity, total, cost }, options, values, valueCount) {
-  const pool = replyPool(scores, targets.length, 2);
-  const exact = pool.length === scores.length;
+function planTwo(context, options, values, valueCount) {
+  const { scores, targets, feedback, capacity, total, cost, onProgress, depth } = context;
+  // Each first guess reuses the same scratch arrays, so we can check every
+  // profile without storing the full guess-by-target table.
+  const initial = targets.map((_, i) => i);
   const stats = options.length;
   const mask = maskOf(options.map(option => option.stat));
-  const unmatched = Array.from({ length: 1 << STAT_KEYS.length }, (_, bits) =>
-    STAT_KEYS.filter((_, i) => (mask & ~bits) & (1 << i)).length);
-  const branches = Math.max(1, ...pool.map(s => s.outcomeCount)) + 1;
+  const fields = Array.from({ length: 1 << STAT_KEYS.length }, (_, bits) =>
+    STAT_KEYS.filter((_, i) => bits & (1 << i)).length);
+  const branches = scores.reduce((max, s) => Math.max(max, s.outcomeCount), 1) + 1;
   const seen = new Uint32Array(capacity + 1), index = new Int32Array(capacity + 1);
   const sizes = new Int32Array(branches), missing = new Int32Array(branches);
   const last = new Int32Array(branches), combined = new Int32Array(branches);
@@ -35,25 +36,30 @@ function planTwo({ scores, targets, feedback, capacity, total, cost }, options, 
   const nowBest = new Int32Array(valueCount), nowDirect = new Int32Array(valueCount);
   const largest = new Int32Array(branches * valueCount), visited = new Uint32Array(largest.length);
   let stamp = 0;
-  for (const score of pool) {
+  // Reuse this pass on smaller branches with one hint and two guesses
+  // left. Only the initial pass needs the totals for drawing before play.
+  function measure(score, ids, hidden, minimumGain = 0, collect = false) {
     stamp++;
-    let count = 0;
-    valueWins.fill(0);
-    valueDirect.fill(0);
+    let count = 0, direct = 0;
+    if (collect) {
+      valueWins.fill(0);
+      valueDirect.fill(0);
+    }
     const guess = score.group[0];
-    for (let i = 0; i < targets.length; i++) {
+    for (const i of ids) {
       const target = targets[i];
       const won = guess.answerKey === target.answerKey;
       const key = won ? capacity : feedback(guess, i);
       if (seen[key] !== stamp) {
         seen[key] = stamp;
         index[key] = count;
-        missing[count] = won ? 0 : unmatched[key & mask];
+        missing[count] = won ? 0 : fields[hidden & ~key];
         sizes[count] = best[count] = after[count] = 0;
         last[count++] = -1;
       }
       const b = index[key];
       sizes[b] += target.weight;
+      if (won) direct += target.weight;
       if (!target.playable) continue;
       // Two printed profiles of the same answer can land in one cell.
       const weight = target.weight + (last[b] === target.answerKey ? combined[b] : 0);
@@ -67,37 +73,53 @@ function planTwo({ scores, targets, feedback, capacity, total, cost }, options, 
         if (weight <= previous) continue;
         visited[slot] = stamp;
         largest[slot] = weight;
-        valueWins[value] += weight - previous;
+        if (collect) valueWins[value] += weight - previous;
         after[b] += weight - previous;
-        if (won) valueDirect[value] = weight;
+        if (collect && won) valueDirect[value] = weight;
       }
     }
-    for (let v = 0; v < valueCount; v++) {
+    if (collect) for (let v = 0; v < valueCount; v++) {
       if (valueWins[v] > nowBest[v] || (valueWins[v] === nowBest[v] && valueDirect[v] > nowDirect[v])) {
         nowBest[v] = valueWins[v];
         nowDirect[v] = valueDirect[v];
       }
     }
-    let wins = 0, hints = 0;
+    let wins = 0, hints = 0, spread = 0;
     for (let b = 0; b < count; b++) {
       wins += best[b];
       // A stat just matched is constant within the branch: it contributes
       // exactly best[b] to the sum, but cannot be drawn as a hint after it.
       const gain = after[b] - stats * best[b];
-      if (missing[b] && gain > 0) {
+      const coverage = best[b] + (missing[b] ? gain / missing[b] : 0);
+      spread += Math.sqrt(sizes[b] * coverage);
+      if (missing[b] && gain > 0 && gain >= minimumGain * sizes[b] * missing[b] - 1e-10) {
         wins += gain / missing[b];
         hints += sizes[b];
       }
     }
-    score.hintTiming = { wins, spent: 2 * total - score.winning, hints };
+    return { wins, hints, spread, direct };
+  }
+  for (const [i, score] of scores.entries()) {
+    if (i % 32 === 0) onProgress?.('singleHint', i, scores.length);
+    const { wins, hints, spread } = measure(score, initial, mask, 0, depth === 2);
+    if (depth === 2) score.hintTiming = { wins, spent: 2 * total - score.winning, hints };
+    else {
+      score.withHint = wins;
+      score.hintSpread = spread;
+    }
+  }
+  if (depth > 2) {
+    // Keep the scratch buffers in this search only. The public result is
+    // copied through the worker and must not contain functions or tables.
+    context.measureLastHint = measure;
+    return;
   }
   for (const option of options) {
     option.expectedSolveProb = option.buckets.reduce((sum, b) => sum + nowBest[b.id], 0) / total;
     option.expectedAttempts = 2 - option.buckets.reduce((sum, b) => sum + nowDirect[b.id], 0) / total;
   }
   const now = { wins: total * mean(options, 'expectedSolveProb'), spent: total * mean(options, 'expectedAttempts') };
-  for (const score of pool) score.hintTiming = timing(now, score.hintTiming, total, 2, exact, cost);
-  return exact;
+  for (const score of scores) score.hintTiming = timing(now, score.hintTiming, total, 2, true, cost);
 }
 
 // At a small endgame compare using a single hint now against waiting for a
@@ -199,10 +221,15 @@ export function evaluateHint(context) {
       expectedSolveProb: null, expectedAttempts: null
     };
   });
+  // Include actual conditional hint coverage in the choice of deeper
+  // openings, even for moves with low entropy or no immediate win.
+  if (remainingHints > 0 && depth > 2 && targets.length > 1) {
+    planTwo(context, options, values, valueCount);
+  }
   let evaluationDepth = 1, exact = true;
   if (remainingHints > 0 && bestMove && depth === 2) {
     evaluationDepth = 2;
-    exact = planTwo(context, options, values, valueCount);
+    planTwo(context, options, values, valueCount);
   } else if (remainingHints > 0 && planner && targets.length <= PLANNER_LIMIT) {
     // A new solution is needed for every possible hint. Keep a shorter,
     // explicitly labeled horizon when that would multiply a deep search.

@@ -5,6 +5,7 @@ import { allCards, dataGeneratedAt, monsterCards } from '../src/cards_data.js';
 import { MASTER_DUEL_DATA_URL, YGOPRO_ALL_DATA_URL, checkCardUpdate, validateCards } from '../src/data.js';
 import { buildCardModule } from '../src/catalog.js';
 import { filterCandidatesByHints, getGuessFeedback, hintsFromFeedback } from '../src/utils.js';
+import { createSolver } from '../src/solver.js';
 import { makeCard } from './fixtures/cards.js';
 
 const isMonster = card => !['spell', 'trap'].includes(card.frameType);
@@ -63,6 +64,35 @@ test('all current monsters have usable public levels and structurally valid artw
 test('current data feedback keeps the true target after source ordering changes', () => {
   assertFeedbackKeepsTargets(allCards);
   assertFeedbackKeepsTargets([...allCards].reverse());
+});
+
+test('two guesses compare every legal submission with one or more hints even for the largest frame', () => {
+  const frames = Map.groupBy(monsterCards, c => c.frameType);
+  const largest = [...frames.values()].reduce((a, b) => a.length > b.length ? a : b);
+  const solve = createSolver(monsterCards);
+  for (const remainingHints of [1, 2]) {
+    const result = solve({
+      candidateIds: largest.map(c => c.id), revealedStats: ['frameType'],
+      attempts: 2, remainingHints, problemsLeft: 1
+    });
+    const choices = [...result.snipes, ...result.scouts];
+    assert.equal(choices.length, monsterCards.length);
+    assert.equal(result.hint.exact, true);
+    if (remainingHints === 2) {
+      assert.equal(result.planning.exact, true);
+      assert.equal(result.searchCounts.plan, result.searchCounts.total);
+      assert.ok(result.planning.now.prob >= result.hint.timing.nowProb - 1e-9);
+    }
+    for (const choice of choices) {
+      assert.equal(choice.hintTiming?.exact, true);
+      assert.ok(choice.hintTiming.waitProb >= choice.twoShotProb - 1e-9);
+      assert.ok(choice.hintTiming.waitProb <= 1 + 1e-9);
+      if (remainingHints === 2) {
+        assert.ok(choice.plan.prob >= choice.hintTiming.waitProb - 1e-9);
+        assert.ok(choice.plan.prob <= 1 + 1e-9);
+      }
+    }
+  }
 });
 
 test('new releases, same-name variants and valid stat corrections do not impose snapshot totals', () => {

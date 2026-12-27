@@ -28,3 +28,17 @@ test('hint advice is translated and unavailable resources need no numeric metric
   assert.doesNotMatch(notice.reason, /hintReason/);
   setLocale('ko');
 });
+
+test('small opening differences are explained in both languages', () => {
+  const wait = { prob: 0.98, attempts: 2.5, hints: 0.5 };
+  const now = { prob: 0.985, attempts: 1.96, hints: 1 };
+  for (const [locale, expected] of [['ko', /첫 판정/], ['en', /first guess/]]) {
+    setLocale(locale);
+    const notice = formatHintAdvice({
+      decision: 'save', reason: 'openingTie', plan: { count: 4, limit: 2, exact: false, wait, now }
+    }, {});
+    assert.match(notice.reason, expected);
+    assert.equal(notice.comparison.selected, 0);
+  }
+  setLocale('ko');
+});

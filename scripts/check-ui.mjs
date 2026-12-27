@@ -39,8 +39,12 @@ try {
   };
   const fitsScreen = async () => assert.ok(await page.evaluate(() =>
     document.documentElement.scrollWidth <= innerWidth), 'Page overflow on mobile');
+  // Deep searches may take minutes. Only extend the wait for the worker,
+  // keeping the usual interaction deadline for controls and results.
+  const waitForSolver = () => byId('searchProgress').waitFor({ state: 'hidden', timeout: 600000 });
   const recommend = async () => {
     await click('calcRecBtn');
+    await waitForSolver();
     await page.locator('#recContainer:not(.hidden) #snipeList button').first().waitFor();
   };
 
@@ -141,8 +145,22 @@ try {
     assert.equal(await comparison.locator('tbody tr').count(), 2);
     assert.equal(await comparison.locator('tbody tr.recommended').count(), 1);
     assert.match(await comparison.innerText(), /카드 먼저/);
+    assert.match(await byId('searchSummary').textContent(), /첫 수 \d+가지.*도전 4회/);
     const id = await page.locator('.record-recommendation').getAttribute('data-card-id');
     assert.ok(links.some(c => String(c.id) === id) || await byId('scoutSection').isVisible());
+    await page.locator('#moveDetails > summary').click();
+    if (await byId('compareAll').isVisible()) {
+      const previous = await read('searchSummary');
+      await byId('compareAll').press('Enter');
+      await byId('searchWork').waitFor();
+      assert.equal(await byId('stopSearch').evaluate(el => el === document.activeElement), true);
+      await click('stopSearch');
+      assert.equal(await read('searchSummary'), previous);
+      assert.equal(await byId('compareAll').evaluate(el => el === document.activeElement), true);
+      assert.equal(await page.locator('.record-recommendation').getAttribute('data-card-id'), id);
+      assert.deepEqual(await stored(), before);
+    }
+    await page.locator('#moveDetails > summary').click();
     await page.locator('[data-criteria="horizon"]').click();
     assert.equal(await comparison.isVisible(), false);
     await plan.focus();
@@ -151,6 +169,7 @@ try {
     await byId('localeSelect').selectOption('en');
     await page.setViewportSize({ width: 320, height: 704 });
     assert.match(await comparison.innerText(), /Win rate/);
+    assert.match(await byId('searchSummary').textContent(), /distinct opening moves over 4 guesses/);
     assert.doesNotMatch(await read('strategyMsg'), /NaN|undefined|hintMetrics\.|hintReason\.|planColumn\./);
     await fitsScreen();
     await byId('localeSelect').selectOption('ko');
@@ -200,6 +219,7 @@ try {
     await page.locator('[data-criteria="twoShot"]:enabled').waitFor();
     assert.match(await read('strategyMsg'), /at most 2 guesses/);
     await input('problemsLeft', 4);
+    await waitForSolver();
     await page.locator('.campaign-budget[data-mode="shortfall"]').waitFor();
     assert.match(await read('strategyMsg'), /at least 1 more/);
     await input('totalAttemptsLeft', 0);
@@ -268,6 +288,7 @@ try {
       assert.equal(await afterHint.isVisible(), false);
       assert.equal(await page.locator('#followUps .hint-choice').count(), 0);
       await input('totalAttemptsLeft', 4);
+      await waitForSolver();
       await page.locator('[data-criteria="horizon"][aria-pressed="true"]:enabled').waitFor();
       assert.match(await read('strategyMsg'), /4회 내/);
       assert.doesNotMatch(await read('strategyMsg'), /undefined|NaN|dynamic\./);

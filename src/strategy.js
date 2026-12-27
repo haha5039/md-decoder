@@ -4,6 +4,21 @@ import { getAnswerKey, getGuessFeedback, getRevealedValue, getValidLevels, isFra
 
 export const RECOMMENDATION_LIMIT = 5;
 
+// On a shortlist, small changes in the replies we search can reverse a
+// near-tie. Keep the option to spend the hint after seeing the first result
+// when every challenge still has a full horizon's worth of guesses.
+const SUCCESS_TOLERANCE = 0.01;
+const SAVINGS_PER_HINT = 0.1;
+
+function deferOpeningHint({ planning, budget, horizonDepth, hint }, wait) {
+  const { now, exact } = planning;
+  if (exact || wait.urgent || hint?.guessedCount !== 0 || budget.problems <= 1
+    || budget.total < budget.problems * horizonDepth) return false;
+  const extra = now.hints - wait.hints;
+  return extra > 0 && now.prob <= wait.prob + SUCCESS_TOLERANCE
+    && wait.cost - now.cost < extra * SAVINGS_PER_HINT;
+}
+
 // Keep every item the two responsive lists can show for any comparison. The
 // worker need not copy thousands of scores back to the UI on each request.
 export function visibleScores(scores) {
@@ -42,14 +57,15 @@ export function nextAction(result, manualCriterion) {
   const { budget, hint, total, remainingHints, bestGuessExpectedRemaining } = result;
   const automatic = result.snipes.some(item => item.oneShotProb === 1)
     ? 'oneShot' : chooseCriteria({ ...result, candidateCount: total });
-  const criterion = manualCriterion ?? automatic;
+  const criterion = manualCriterion === 'plan' && !result.planning ? automatic : manualCriterion ?? automatic;
   const ranked = rankRecommendations(result, criterion, budget.available);
   if (criterion === 'plan' && ranked.best?.plan) {
-    const { now } = result.planning;
     const wait = ranked.best.plan;
-    const use = comparePlans(now, wait) < 0;
+    const better = comparePlans(result.planning.now, wait) < 0;
+    const use = better && !deferOpeningHint(result, wait);
+    const reason = use ? 'planNow' : better ? 'openingTie' : 'planWait';
     return { criterion, ranked, advice: { decision: use ? 'use' : 'save',
-      reason: use ? 'planNow' : 'planWait', plan: { wait, count: result.horizonDepth, ...result.planning } } };
+      reason, plan: { wait, count: result.horizonDepth, ...result.planning } } };
   }
   const advice = recommendHintUse({
     attempts: budget.total, problemsLeft: budget.problems, remainingHints, candidateCount: total,

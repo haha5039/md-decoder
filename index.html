@@ -325,6 +325,11 @@
             <details id="moveDetails" class="move-details" hidden>
               <summary data-i18n="main.moveDetails">추천 근거 보기</summary>
               <p id="moveSummary"></p>
+              <p id="searchSummary" class="resource-note"></p>
+              <div id="expandSearch" hidden>
+                <button type="button" id="compareAll" class="btn-secondary" aria-describedby="expandNote" data-i18n="main.compareAll">첫 수 전체 비교</button>
+                <p id="expandNote" class="resource-note" data-i18n="main.expandNote">현재 기준으로 모든 첫 수를 비교합니다. 후보가 많으면 오래 걸립니다. 취소하면 직전 추천으로 돌아갑니다.</p>
+              </div>
               <div class="table-container" id="moveTable">
                 <table>
                   <caption class="sr-only" data-i18n="main.chanceCaption">추천 카드의 일치 확률과 힌트 효과</caption>

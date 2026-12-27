@@ -63,7 +63,7 @@ export function createSolver(cards) {
   const compareFinish = createFinishPlanner(cards);
 
   return function solve({ candidateIds, guessedIds = [], revealedStats = [], attempts = 2,
-    remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts }, onProgress) {
+    remainingHints = 1, problemsLeft = 1, resourceAttempts = attempts, expandOpenings = {} }, onProgress) {
     const started = performance.now();
     const ids = new Set(candidateIds);
     const used = new Set(guessedIds);
@@ -169,13 +169,14 @@ export function createSolver(cards) {
       });
     }
 
-    const context = { scores, targets, feedback, capacity: bucketCapacity, depth, total, onProgress };
+    const context = { scores, targets, feedback, capacity: bucketCapacity, depth, total, onProgress, expandOpenings };
     const planner = depth > 2 && scores.length ? planMoves(context) : null;
     const metric = depth === 1 ? 'oneShot' : depth === 2 ? 'twoShot' : 'horizon';
     const bestMove = sortScores(scores, metric)[0];
     const unknown = STAT_KEYS.filter(stat => !revealedStats.includes(stat));
-    const price = getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft);
-    const hint = evaluateHint({ ...context, planner, bestMove, remainingHints, unknown, cost: price });
+    const price = budget.problems === 1 ? 0 : getHintOpportunityCost(resourceAttempts, remainingHints, problemsLeft);
+    const search = { ...context, planner, bestMove, remainingHints, unknown, cost: price };
+    const hint = evaluateHint(search);
     if (hint) {
       hint.guessedCount = used.size;
       // A legacy partial frame/level may be marked as revealed without a
@@ -199,14 +200,15 @@ export function createSolver(cards) {
       && !hint.incomplete.length && hint.currentOneShotProb < 1) {
       const prices = unknown.slice(0, remainingHints).map((_, spent) => budget.problems === 1
         ? 0 : getHintOpportunityCost(budget.total, remainingHints - spent, budget.problems));
-      planning = planResources(context, { budget, unknown, prices });
+      planning = planResources(search, { budget, unknown, prices });
     }
     // Optimize the final challenge for success with the available hint.
     // If resources are shared with other challenges, leave this comparison opt-in.
-    const preferAfterHint = canPlanHint && problemsLeft === 1 &&
-      scores.some(score => score.hintTiming?.waitProb > bestMove.twoShotProb + 1e-10);
+    const preferAfterHint = canPlanHint && budget.problems === 1 && scores.some(({ hintTiming: timing }) =>
+      timing && (timing.waitProb > bestMove.twoShotProb + 1e-10 ||
+        (Math.abs(timing.waitProb - bestMove.twoShotProb) < 1e-10 && timing.waitAttempts < bestMove.horizonExpectedAttempts - 1e-10)));
     const snipes = [], scouts = [];
-    for (const { group, card: representative, winning, spread, balance, ...score } of scores) {
+    for (const { group, card: representative, winning, spread, balance, withHint, hintSpread, ...score } of scores) {
       for (const { card } of group) {
         const item = { card, profileKey: representative.id, equivalentChoices: group.length, winningCount: winning, ...score };
         // Different card IDs may be accepted only when all six exact values agree.
@@ -215,8 +217,14 @@ export function createSolver(cards) {
     }
     return {
       snipes, scouts, twoTurnExact: true, horizonDepth: depth, horizonExact: planner?.exact ?? true,
-      canPlanHint, preferAfterHint, budget, remainingHints, planning,
+      canPlanHint, preferAfterHint, budget, remainingHints, planning, expandOpenings,
       planningAttempts: depth, profileCount: targets.length, answerCount: weights.size, total, hint,
+      // Count distinct submissions before expanding names or trimming the worker response.
+      searchCounts: {
+        total: scores.length,
+        horizon: scores.filter(s => s.horizonProb != null).length,
+        plan: scores.filter(s => s.plan).length
+      },
       bestGuessExpectedRemaining: Math.min(...scores.map(score => score.expectedRemaining)),
       durationMs: performance.now() - started
     };
@@ -232,7 +240,8 @@ export function sortScores(list, criteria) {
     else if (criteria === 'afterHint') {
       difference = (b.hintTiming?.waitProb ?? -1) - (a.hintTiming?.waitProb ?? -1);
       if (Math.abs(difference) < 1e-10) {
-        difference = (a.hintTiming?.waitCost ?? 0) - (b.hintTiming?.waitCost ?? 0) || b.twoShotProb - a.twoShotProb;
+        difference = (a.hintTiming?.waitCost ?? 0) - (b.hintTiming?.waitCost ?? 0)
+          || (a.hintTiming?.waitHints ?? 0) - (b.hintTiming?.waitHints ?? 0) || b.twoShotProb - a.twoShotProb;
       }
     }
     else if (criteria === 'horizon') difference = (b.horizonProb ?? -1) - (a.horizonProb ?? -1)
@@ -320,12 +329,13 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
   if (tries === 1 && (hint.budgetProb ?? expectedOneShotProb) > currentOneShotProb + 1e-10) {
     return { decision: 'use', reason: 'protectLastAttempt', ...metrics };
   }
-  if (hintReduction < 0.5 && oneShotGain < 0.001) return { decision: 'save', reason: 'noValue', ...metrics };
-
   const timing = hint.timing;
   if (timing) {
-    const nowCost = timing.nowAttempts + opportunityCost;
-    const waitCost = timing.waitAttempts + opportunityCost * timing.waitHints;
+    // With no later challenge to save for, first maximize coverage and
+    // then minimize submissions, even when a hint only rarely helps.
+    const price = problems === 1 ? 0 : opportunityCost;
+    const nowCost = timing.nowAttempts + price;
+    const waitCost = timing.waitAttempts + price * timing.waitHints;
     const gainOverWaiting = timing.nowProb - timing.waitProb;
     if (gainOverWaiting < -1e-9 || (Math.abs(gainOverWaiting) <= 1e-9 && nowCost >= waitCost - 1e-9)) {
       return { decision: 'save', reason: 'waitForJudgment', ...metrics, timing };
@@ -334,6 +344,8 @@ export function recommendHintUse({ attempts, remainingHints, problemsLeft = 1, c
       || (Math.abs(gainOverWaiting) <= 1e-9 && nowCost < waitCost - 1e-9);
     return { decision: use ? 'use' : 'save', reason: use ? (gainOverWaiting > 1e-9 ? 'betterThanWaiting' : 'saveAttempts') : 'weakValue', ...metrics, timing };
   }
+
+  if (hintReduction < 0.5 && oneShotGain < 0.001) return { decision: 'save', reason: 'noValue', ...metrics };
 
   // A big initial pool supplies only a one-step estimate. Inspect the first
   // judgment before committing a scarce hint, unless the measured improvement

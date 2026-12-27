@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chooseCriteria, createSolver, sortScores } from '../src/solver.js';
-import { previewFollowUps, rankRecommendations, visibleScores, RECOMMENDATION_LIMIT } from '../src/strategy.js';
+import { nextAction, previewFollowUps, rankRecommendations, visibleScores, RECOMMENDATION_LIMIT } from '../src/strategy.js';
 import { getGuessFeedback } from '../src/utils.js';
 import { makeCard, ruleCards } from './fixtures/cards.js';
 
@@ -48,6 +48,7 @@ test('3 and 4 guesses agree with an independent tree, including printed levels, 
   const special = ruleCards.find(card => card.id === 1686814);
   for (const [attempts, cards] of [
     [3, examples(36)],
+    [3, [...examples(17), ...examples(8).map((c, i) => ({ ...c, id: 100 + i }))]],
     [4, [...ruleCards, { ...special, level: 12, id: 80 }, { ...special, id: 81 }, ...examples(5)]]
   ]) {
     const targets = cards.slice(1);
@@ -89,6 +90,20 @@ test('a hint after the first guess can change which card should be played', () =
   }
 });
 
+test('a last-problem hint can save submissions at equal success even when most draws reveal a constant', () => {
+  const cards = [makeCard(1), makeCard(2, { atk: 900 }), makeCard(3)];
+  const solve = createSolver(cards);
+  const request = { candidateIds: ids(cards), revealedStats: ['frameType'], remainingHints: 1 };
+  const final = solve({ ...request, attempts: 2, problemsLeft: 1 });
+  const shared = solve({ ...request, attempts: 3, problemsLeft: 2 });
+  close(final.hint.timing.nowProb, 1);
+  close(final.hint.timing.waitProb, 1);
+  close(final.hint.timing.nowAttempts, 19 / 15);
+  close(final.hint.timing.waitAttempts, 4 / 3);
+  assert.equal(nextAction(final).advice.decision, 'use');
+  assert.equal(nextAction(shared).advice.decision, 'save');
+});
+
 test('a last guess with multiple hints uses random distinct properties and accounts for equivalent answers', () => {
   const cards = [makeCard(1), makeCard(2), makeCard(3, { def: 0 }), makeCard(4, { atk: 0 })];
   const result = createSolver(cards)({ candidateIds: ids(cards), attempts: 1, remainingHints: 5,
@@ -100,24 +115,26 @@ test('a last guess with multiple hints uses random distinct properties and accou
   close(result.hint.budgetProb, 1);
 });
 
-test('bounded search keeps rankings stable after a data reorder and sends all visible options to the UI', () => {
-  const cards = [...examples(140), ...ruleCards, makeCard(500), makeCard(501)];
-  const byId = new Map(cards.map(c => [c.id, c]));
-  for (const attempts of [2, 4]) {
-    const request = { candidateIds: ids(cards.slice(0, 96)), attempts, guessedIds: [98] };
-    const result = createSolver(cards)(request);
-    if (attempts === 4) assert.equal(result.horizonExact, false);
-    const reverse = createSolver([...cards].reverse())(request);
-    const compact = list => visibleScores(list).map(item => ({ ...item, card: byId.get(item.cardId) }));
-    const hydrated = { snipes: compact(result.snipes), scouts: compact(result.scouts) };
-    for (const criterion of ['entropy', 'expected', 'minimax', 'oneShot', 'twoShot', attempts === 2 ? 'afterHint' : 'horizon']) {
-      const visible = source => {
-        const { snipes, scouts, best } = rankRecommendations(source, criterion, attempts);
-        const top = list => list.slice(0, RECOMMENDATION_LIMIT).map(score => score.card.id);
-        return [best.card.id, top(snipes), top(scouts)];
-      };
-      assert.deepEqual(visible(hydrated), visible(result));
-      assert.deepEqual(visible(reverse), visible(result));
+for (const [size, count, exact] of [[140, 96, true], [250, 210, false]]) {
+  test(`Search with ${count} profiles keeps rankings stable after a reorder and sends all visible options to the UI`, () => {
+    const cards = [...examples(size), ...ruleCards, makeCard(500), makeCard(501)];
+    const byId = new Map(cards.map(c => [c.id, c]));
+    for (const attempts of [2, 4]) {
+      const request = { candidateIds: ids(cards.slice(0, count)), attempts, guessedIds: [count + 2] };
+      const result = createSolver(cards)(request);
+      if (attempts === 4) assert.equal(result.horizonExact, exact);
+      const reverse = createSolver([...cards].reverse())(request);
+      const compact = list => visibleScores(list).map(item => ({ ...item, card: byId.get(item.cardId) }));
+      const hydrated = { snipes: compact(result.snipes), scouts: compact(result.scouts) };
+      for (const criterion of ['entropy', 'expected', 'minimax', 'oneShot', 'twoShot', attempts === 2 ? 'afterHint' : 'horizon']) {
+        const visible = source => {
+          const { snipes, scouts, best } = rankRecommendations(source, criterion, attempts);
+          const top = list => list.slice(0, RECOMMENDATION_LIMIT).map(score => score.card.id);
+          return [best.card.id, top(snipes), top(scouts)];
+        };
+        assert.deepEqual(visible(hydrated), visible(result));
+        assert.deepEqual(visible(reverse), visible(result));
+      }
     }
-  }
-});
+  });
+}

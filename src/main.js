@@ -28,6 +28,7 @@ let answerCount = 0;
 let activeCriteria = 'entropy';
 let manualCriteria = false;
 let calculating = false;
+let previousSearch = null;
 let progress = null;
 let solverWorker = null;
 let calculationId = 0;
@@ -51,6 +52,7 @@ const candidateList = document.getElementById('candidateList');
 const candidateSearch = document.getElementById('candidateSearch');
 const showMoreCandidates = document.getElementById('showMoreCandidates');
 const moveDetails = document.getElementById('moveDetails');
+const compareAll = document.getElementById('compareAll');
 const nextMove = document.getElementById('nextMove');
 const cardsById = new Map(allCards.map(card => [card.id, card]));
 const answerKeys = new Map(allCards.map(card => [card.id, getAnswerKey(card)]));
@@ -734,6 +736,17 @@ function renderMoveDetails() {
     total: candidates.length, wins: best.winningCount, outcomes: best.outcomeCount,
     mean: best.expectedRemaining.toFixed(1), worst: best.minimax
   }) + ' ' + t('main.moveSummaryNote');
+  const { searchCounts, horizonDepth, planning, horizonExact } = calculatedResults;
+  const limited = activeCriteria === 'plan' || activeCriteria === 'horizon';
+  const exact = activeCriteria === 'plan' ? planning.exact : activeCriteria !== 'horizon' || horizonExact;
+  const count = limited ? searchCounts[activeCriteria] : searchCounts.total;
+  const depth = limited ? horizonDepth : ['twoShot', 'afterHint'].includes(activeCriteria) ? 2 : 1;
+  const summary = depth === 1 ? 'main.searchOne' : exact ? 'main.searchAll'
+    : count === searchCounts.total ? 'main.searchReplies' : 'main.searchEstimate';
+  document.getElementById('searchSummary').textContent = t(summary, {
+    count, total: searchCounts.total, depth
+  });
+  document.getElementById('expandSearch').hidden = count === searchCounts.total;
   if (activeCriteria === 'horizon') {
     document.getElementById('moveSummary').textContent += ' ' + t('main.expectedAttempts', {
       count: calculatedResults.horizonDepth, attempts: best.horizonExpectedAttempts.toFixed(2)
@@ -820,6 +833,12 @@ function renderProgress(value) {
   } else searchWork.removeAttribute('value');
 }
 
+function restorePreviousSearch() {
+  if (!previousSearch) return;
+  ({ calculatedResults, manualCriteria, activeCriteria } = previousSearch);
+  previousSearch = null;
+}
+
 function cancelCalculation() {
   calculationId++;
   if (calculating) {
@@ -827,9 +846,19 @@ function cancelCalculation() {
     solverWorker = null;
   }
   calculating = false;
+  restorePreviousSearch();
   renderProgress(null);
   calcRecBtn.disabled = false;
   calcRecBtn.textContent = t('main.calculate');
+}
+
+function calculationFailed(message) {
+  cancelCalculation();
+  updateHintStrategy(true);
+  const warning = document.createElement('p');
+  warning.className = 'strategy-advice';
+  warning.textContent = message;
+  strategyMsg.prepend(warning);
 }
 
 function hydrateSolverResult(result) {
@@ -847,14 +876,14 @@ function requestSolver() {
       return;
     }
     if (data.error) {
-      cancelCalculation();
-      strategyMsg.textContent = t('dynamic.calcFailed', { error: data.error });
+      calculationFailed(t('dynamic.calcFailed', { error: data.error }));
       return;
     }
     calculating = false;
     renderProgress(null);
     calcRecBtn.disabled = false;
     calcRecBtn.textContent = t('main.calculate');
+    restorePreviousSearch();
     calculatedResults = hydrateSolverResult(data.result);
     updateHintStrategy(true);
   };
@@ -862,18 +891,21 @@ function requestSolver() {
     if (worker !== solverWorker) return;
     worker.terminate();
     solverWorker = null;
-    cancelCalculation();
-    strategyMsg.textContent = t('dynamic.calcUnavailable');
+    calculationFailed(t('dynamic.calcUnavailable'));
   };
   solverWorker = worker;
   return worker;
 }
 
-function calculateRecommendations() {
+function calculateRecommendations(expand = false) {
   if (!candidates.length || hasSolvedGuess(hints, allCards, candidates)) return;
   const attempts = budget(totalAttemptsLeft.value);
   const problems = budget(problemsLeft.value, 1);
   cancelCalculation();
+  // Keep only the compact display result during an extended search. A change
+  // of clues or resources always starts a fresh calculation.
+  if (expand) previousSearch = { calculatedResults, manualCriteria, activeCriteria };
+  const expandOpenings = expand ? { ...calculatedResults.expandOpenings, [activeCriteria]: true } : {};
   manualCriteria = false;
   calculatedResults = null;
   calculating = true;
@@ -893,19 +925,25 @@ function calculateRecommendations() {
         candidateIds: candidates.map(card => card.id),
         guessedIds: [...new Set(hints.filter(hint => hint.type === 'guess').map(hint => hint.cardId))],
         revealedStats: [...new Set(hints.filter(hint => hint.isCorrect).map(hint => hint.stat))],
-        attempts, remainingHints: budget(hintsLeft.value), problemsLeft: problems
+        attempts, remainingHints: budget(hintsLeft.value), problemsLeft: problems, expandOpenings
       }
     });
   } catch (error) {
-    cancelCalculation();
-    strategyMsg.textContent = t('dynamic.calcFailed', { error: error.message });
+    calculationFailed(t('dynamic.calcFailed', { error: error.message }));
   }
 }
-calcRecBtn.addEventListener('click', calculateRecommendations);
+calcRecBtn.addEventListener('click', () => calculateRecommendations());
+compareAll.addEventListener('click', () => {
+  if (calculating || !calculatedResults) return;
+  calculateRecommendations(true);
+  if (calculating) document.getElementById('stopSearch').focus();
+});
 document.getElementById('stopSearch').addEventListener('click', () => {
+  const restore = Boolean(previousSearch);
   cancelCalculation();
   updateHintStrategy(true);
-  calcRecBtn.focus({ preventScroll: true });
+  if (restore) compareAll.focus();
+  else calcRecBtn.focus({ preventScroll: true });
 });
 
 function renderPlanComparison({ caption, rows, selected }) {

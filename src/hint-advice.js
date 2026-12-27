@@ -30,7 +30,9 @@ export function formatHintAdvice(advice, hint) {
     });
     const use = advice.decision === 'use';
     const [chosen, other] = use ? [now, wait] : [wait, now];
-    if (chosen.urgent && chosen.prob - other.prob >= 0.0001) {
+    if (advice.reason === 'openingTie') {
+      reason = t('hintReason.openingTie');
+    } else if (chosen.urgent && chosen.prob - other.prob > 1e-10) {
       reason = t('hintReason.planChance', { count });
     } else if (chosen.hints < other.hints - 0.01 && chosen.attempts > other.attempts + 0.01) {
       reason = t('hintReason.planConserve', { hints: (other.hints - chosen.hints).toFixed(2) });
